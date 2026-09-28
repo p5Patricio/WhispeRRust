@@ -1,0 +1,14 @@
+# WhisperKey — Dictado por Voz Local y Privado
+
+> WhisperKey es una herramienta de dictado por voz y transcripción en tiempo real que corre modelos de OpenAI Whisper localmente en tu hardware (GPU/CUDA o CPU) sin enviar audio a la nube. Desarrollada por Symmetrical Code y Patricio García.
+
+## Características Principales
+- 100% Offline y Privado: El audio nunca sale de tu equipo, ideal para código sensible, secretos y confidencialidad profesional.
+- Rendimiento Nativo: Impulsado por whisper.cpp con aceleración por hardware.
+- Bilingüe y Spanglish Técnico: Optimizado para transcripción fluida de términos de programación en inglés y español.
+- Integración Global: Dictado directo sobre cualquier editor de código, terminal o procesador de texto mediante atajo global.
+
+## Enlaces Oficiales
+- [Sitio Web](https://whisperkey.symmetricalcode.com/): Descargas, documentación de instalación y requisitos de sistema.
+- [Symmetrical Code](https://www.symmetricalcode.com/): Estudio de desarrollo detrás de WhisperKey.
+- [GitHub](https://github.com/p5Patricio/WhisperKey): Código fuente, releases y seguimiento de issues.
