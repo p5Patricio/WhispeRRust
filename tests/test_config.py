@@ -327,3 +327,80 @@ class TestDefaultTemplate:
     def test_default_model_is_auto(self) -> None:
         parsed = tomllib.loads(config_module.DEFAULT_TOML_CONTENT)
         assert parsed["model"]["name"] == "auto"
+
+
+class TestWriteConfigPersistence:
+    """write_config must produce a file that load_config reads back unchanged."""
+
+    def test_prompt_with_quotes_backslash_and_newline_round_trips(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "config.toml"
+        prompt = 'Dijo "hola" en C:\\temp\\nuevo\nsegunda línea\ttab'
+        config_module.write_config(str(path), {"transcription": {"prompt": prompt}})
+
+        assert config_module.load_config(str(path))["transcription"]["prompt"] == prompt
+
+    def test_audio_device_round_trips(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "config.toml"
+        config_module.write_config(
+            str(path), {"audio": {"device": "Micrófono (USB Audio)"}}
+        )
+
+        assert (
+            config_module.load_config(str(path))["audio"]["device"]
+            == "Micrófono (USB Audio)"
+        )
+
+    def test_missing_audio_device_defaults_to_empty(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # Configs written by older versions have no [audio] device key.
+        path = tmp_path / "config.toml"
+        path.write_text("[audio]\nsample_rate = 16000\n", encoding="utf-8")
+
+        assert config_module.load_config(str(path))["audio"]["device"] == ""
+
+    def test_write_leaves_no_temp_file_behind(self, tmp_path: pathlib.Path) -> None:
+        config_dir = tmp_path / "cfg"
+        config_dir.mkdir()
+        path = config_dir / "config.toml"
+        config_module.write_config(str(path), {"model": {"name": "small"}})
+        config_module.write_config(str(path), {"model": {"name": "base"}})
+
+        assert [p.name for p in config_dir.iterdir()] == ["config.toml"]
+
+    def test_failed_write_keeps_previous_file_and_cleans_up(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_dir = tmp_path / "cfg"
+        config_dir.mkdir()
+        path = config_dir / "config.toml"
+        config_module.write_config(str(path), {"model": {"name": "small"}})
+        before = path.read_text(encoding="utf-8")
+
+        def boom(*_args, **_kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(config_module.os, "replace", boom)
+        with pytest.raises(OSError):
+            config_module.write_config(str(path), {"model": {"name": "base"}})
+
+        assert path.read_text(encoding="utf-8") == before
+        assert [p.name for p in config_dir.iterdir()] == ["config.toml"]
+
+
+class TestCorruptConfig:
+    def test_corrupt_file_is_backed_up_and_defaults_returned(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text('[transcription]\nprompt = "unterminated\n', encoding="utf-8")
+
+        cfg = config_module.load_config(str(path))
+
+        assert cfg == config_module.DEFAULTS
+        backup = tmp_path / "config.toml.bak"
+        assert backup.read_text(encoding="utf-8").startswith("[transcription]")
+        # A fresh, valid file replaces the broken one, so the next launch works.
+        assert config_module.load_config(str(path))["model"]["name"] == "auto"

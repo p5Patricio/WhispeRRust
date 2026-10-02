@@ -183,7 +183,7 @@ def main() -> None:
             # Ocultar nuevamente después del onboarding
             root.withdraw()
         else:
-            config_module.write_config(str(config_path), {"first_run": False})
+            config_module.write_config(str(config_path), {"app": {"first_run": False}})
 
     # Recargar configuración actualizada tras el onboarding
     try:

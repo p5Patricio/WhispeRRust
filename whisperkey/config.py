@@ -6,6 +6,7 @@ import copy
 import logging
 import os
 import pathlib
+import tempfile
 import tomllib
 
 log = logging.getLogger(__name__)
@@ -24,6 +25,7 @@ DEFAULTS = {
         "dtype": "float32",
         "queue_maxsize": 100,
         "notification_sounds": True,
+        "device": "",
     },
     "hotkeys": {
         "ptt": "f9",
@@ -78,6 +80,8 @@ dtype = "float32"
 queue_maxsize = 100
 # Sonidos de notificación para inicio/parada/errores/listo
 notification_sounds = true
+# Micrófono a usar; vacío = dispositivo predeterminado del sistema
+device = ""
 
 [hotkeys]
 # Tecla para Push-to-Talk (mantener presionada mientras hablás)
@@ -246,9 +250,58 @@ def _validate_hotkeys(hotkeys: dict) -> None:
     _check("cancel", hotkeys.get("cancel", ""), allow_empty=True)
 
 
+def _atomic_write_text(path: pathlib.Path, text: str) -> None:
+    """Write *text* to *path* so readers never see a partial file.
+
+    The content goes to a temp file in the same directory (same filesystem, so
+    os.replace is atomic) and only replaces the target once fully on disk. A
+    crash mid-write used to leave a truncated config.toml that stopped the app
+    from starting.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=path.name + ".", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _write_default_config(path: pathlib.Path) -> None:
     """Write a commented default config.toml."""
-    path.write_text(DEFAULT_TOML_CONTENT, encoding="utf-8")
+    _atomic_write_text(path, DEFAULT_TOML_CONTENT)
+
+
+_TOML_ESCAPES = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\b": "\\b",
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+}
+
+
+def _toml_string(value: str) -> str:
+    """Format *value* as a TOML basic string, escaping what the spec requires."""
+    out = []
+    for ch in value:
+        if ch in _TOML_ESCAPES:
+            out.append(_TOML_ESCAPES[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
 
 
 def detect_optimal_model(config: dict) -> str:
@@ -419,7 +472,7 @@ def write_config(path: str | None, config_dict: dict) -> None:
             value = config_dict[current_section][key]
             indent = line[: len(line) - len(line.lstrip())]
             if isinstance(value, str):
-                formatted = f'"{value}"'
+                formatted = _toml_string(value)
             elif isinstance(value, bool):
                 formatted = str(value).lower()
             else:
@@ -428,7 +481,7 @@ def write_config(path: str | None, config_dict: dict) -> None:
         else:
             out_lines.append(line)
 
-    p.write_text("".join(out_lines), encoding="utf-8")
+    _atomic_write_text(p, "".join(out_lines))
 
 
 def load_config(path: str | None = None) -> dict:
@@ -446,8 +499,25 @@ def load_config(path: str | None = None) -> dict:
         _write_default_config(p)
         return copy.deepcopy(DEFAULTS)
 
-    with open(p, "rb") as f:
-        user_config = tomllib.load(f)
+    try:
+        with open(p, "rb") as f:
+            user_config = tomllib.load(f)
+    except tomllib.TOMLDecodeError as exc:
+        # A corrupt file used to end the app with a silent exit on every
+        # launch. Keep the bad file for recovery and start from defaults.
+        backup = p.with_name(p.name + ".bak")
+        log.warning(
+            "config.toml está dañado (%s). Se guarda copia en %s y se "
+            "restauran los valores por defecto.",
+            exc,
+            backup,
+        )
+        try:
+            os.replace(p, backup)
+        except OSError as backup_exc:
+            log.warning("No se pudo respaldar el config dañado: %s", backup_exc)
+        _write_default_config(p)
+        return copy.deepcopy(DEFAULTS)
 
     config = _deep_merge(DEFAULTS, user_config)
     _validate(config)
