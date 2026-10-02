@@ -84,6 +84,20 @@ class TestInjectText:
         # Should not restore because previous was too large
         assert clipboard_state["current"] == "new text"
 
+    def test_inject_does_not_wipe_clipboard_when_previous_is_empty(
+        self, mock_dependencies: tuple
+    ) -> None:
+        # pyperclip returns "" when the clipboard holds an image or files;
+        # restoring it would overwrite that content with an empty string.
+        clipboard_state, _ = mock_dependencies
+        clipboard_state["current"] = ""
+        clipboard_state["copies"] = 0
+
+        injection.inject_text("new text", restore_delay_s=0.0)
+
+        assert clipboard_state["copies"] == 1  # only the dictated text
+        assert clipboard_state["current"] == "new text"
+
     def test_inject_raises_injection_error_on_failure(self, mock_dependencies: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
         def failing_copy(_: str) -> None:
             raise RuntimeError("clipboard broken")

@@ -243,6 +243,52 @@ class TestTranscriptionWorker:
 
         assert not injected
 
+    def test_dictation_is_saved_to_history_when_injection_fails(
+        self, isolated_home
+    ) -> None:
+        from whisperkey import history
+
+        state = AppState(audio_queue_maxsize=10)
+        state.set_model(FakeServer("texto que no se pudo pegar"))
+        sounds = MagicMock()
+
+        def failing_injection(_text: str) -> None:
+            raise RuntimeError("paste failed")
+
+        worker = threading.Thread(
+            target=transcription.transcription_worker,
+            args=(state, _config(), failing_injection, sounds),
+            daemon=True,
+        )
+        worker.start()
+        state.audio_queue.put(_voice(secs=0.2))
+        state.put_sentinel()
+        assert _wait(lambda: sounds.play_error.called)
+        self._stop_worker(state, worker)
+
+        texts = [entry["text"] for entry in history.get_entries()]
+        assert texts == ["texto que no se pudo pegar"]
+        sounds.play_done.assert_not_called()
+
+    def test_success_log_does_not_contain_dictated_text(
+        self, isolated_home, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "mi contrasena es hunter2"
+        state = AppState(audio_queue_maxsize=10)
+        state.set_model(FakeServer(secret))
+        injected: list[str] = []
+
+        with caplog.at_level("DEBUG"):
+            worker = self._start_worker(state, _config(), injected)
+            state.audio_queue.put(_voice(secs=0.2))
+            state.put_sentinel()
+            assert _wait(lambda: injected)
+            self._stop_worker(state, worker)
+
+        assert injected == [secret]
+        assert secret not in caplog.text
+        assert f"({len(secret)} caracteres)" in caplog.text
+
 
 # ----------------------------------------------------------------------
 # load_model / unload_model

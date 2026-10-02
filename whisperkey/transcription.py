@@ -589,12 +589,16 @@ def _transcribe_buffer(
             logger.warning("Transcripción vacía tras limpieza (no se reconoció voz).")
             _clear_overlay()
             return
-        logger.info("Transcripción exitosa: %s", full)
+        # Only the length is logged: the log file is plain text on disk and a
+        # dictation can contain passwords, names or anything else private.
+        logger.info("Transcripción exitosa (%d caracteres)", len(full))
         _clear_overlay()
-        injection_fn(full)
-        sounds.play_done()
+        # The history is written before injecting so a failed paste does not
+        # lose the dictation: it can still be recovered from the history.
         add_entry(full)
         trim()
+        injection_fn(full)
+        sounds.play_done()
 
     if not buffer:
         logger.warning("No hay audio acumulado para transcribir.")
