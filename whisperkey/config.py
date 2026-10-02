@@ -196,10 +196,6 @@ def _validate(config: dict) -> None:
     if not isinstance(language, str):
         raise ValueError("transcription.language debe ser un string ('' = automático)")
 
-    cancel = config["hotkeys"].get("cancel", "")
-    if not isinstance(cancel, str):
-        raise ValueError("hotkeys.cancel debe ser un string ('' = desactivado)")
-
     valid_positions = ("bottom-right", "bottom-left", "top-right", "top-left")
     if config["overlay"]["position"] not in valid_positions:
         raise ValueError(f"overlay.position debe ser uno de {valid_positions}")
@@ -210,24 +206,44 @@ def _validate(config: dict) -> None:
             f"overlay.opacity debe estar entre 0.1 y 1.0, se recibió: {opacity}"
         )
 
-    if not isinstance(config["hotkeys"]["ptt"], str) or not config["hotkeys"]["ptt"].strip():
-        raise ValueError("hotkeys.ptt debe ser un string no vacío")
+    _validate_hotkeys(config["hotkeys"])
 
-    toggle = config["hotkeys"]["toggle"]
-    if isinstance(toggle, list):
-        if not toggle:
-            raise ValueError("hotkeys.toggle no puede ser una lista vacía")
-        for k in toggle:
-            if not isinstance(k, str):
-                raise ValueError(f"hotkeys.toggle debe contener strings, se recibió: {type(k)}")
-        # Warn on dangerous combos
-        if set(k.lower() for k in toggle) == {"win", "l"}:
-            log.warning("hotkeys.toggle = ['win', 'l'] conflicta con el bloqueo de pantalla de Windows")
-    elif isinstance(toggle, str):
-        if not toggle.strip():
-            raise ValueError("hotkeys.toggle debe ser un string no vacío")
-    else:
-        raise ValueError("hotkeys.toggle debe ser un string o una lista de strings")
+
+def _validate_hotkeys(hotkeys: dict) -> None:
+    """Reject hotkeys that the listener could not resolve at startup.
+
+    Only a single key per hotkey is supported: the listener matches one key
+    event, so a list such as ["ctrl", "alt", "d"] would silently trigger on
+    its first element alone.
+    """
+    # Imported lazily: pulls in pynput, which config must not require to load.
+    from whisperkey.hotkeys import resolve_key
+
+    def _check(name: str, value, allow_empty: bool, allow_list: bool = False) -> None:
+        if allow_list and isinstance(value, list):
+            if not value:
+                raise ValueError(f"hotkeys.{name} no puede ser una lista vacía")
+            if len(value) > 1:
+                raise ValueError(
+                    f"hotkeys.{name} sólo admite una tecla; las combinaciones "
+                    f"no están soportadas, se recibió: {value}"
+                )
+            value = value[0]
+        if not isinstance(value, str):
+            raise ValueError(f"hotkeys.{name} debe ser un string")
+        if not value.strip():
+            if allow_empty:
+                return
+            raise ValueError(f"hotkeys.{name} debe ser un string no vacío")
+        try:
+            resolve_key(value)
+        except ValueError as exc:
+            raise ValueError(f"hotkeys.{name} no es válida: {exc}") from exc
+
+    _check("ptt", hotkeys["ptt"], allow_empty=False)
+    _check("toggle", hotkeys["toggle"], allow_empty=False, allow_list=True)
+    _check("load_model_key", hotkeys.get("load_model_key", ""), allow_empty=True)
+    _check("cancel", hotkeys.get("cancel", ""), allow_empty=True)
 
 
 def _write_default_config(path: pathlib.Path) -> None:

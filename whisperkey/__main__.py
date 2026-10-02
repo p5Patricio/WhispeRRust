@@ -30,6 +30,65 @@ except ImportError:  # pragma: no cover
     _CTK_AVAILABLE = False
 
 
+class StartupError(Exception):
+    """Fallo de arranque con un mensaje pensado para mostrarse al usuario."""
+
+
+def _start_input(state, config, overlay, sounds, on_load, on_unload):
+    """Inicia el stream de audio y el listener de teclado.
+
+    En el build ventana (pythonw / PyInstaller) no hay consola: una excepción
+    aquí mataba la aplicación sin ningún aviso. Se convierte en StartupError
+    con un mensaje accionable para que el llamador lo muestre.
+    """
+    try:
+        stream = start_stream(state, config, overlay)
+    except Exception as exc:
+        log.exception("No se pudo iniciar la captura de audio")
+        raise StartupError(
+            "No se pudo abrir el micrófono. Conecta uno o revisa los permisos "
+            "de micrófono de Windows y vuelve a abrir WhisperKey.\n\n"
+            f"Detalle: {exc}"
+        ) from exc
+
+    try:
+        listener = start_listener(
+            state, config, overlay, sounds, on_load=on_load, on_unload=on_unload
+        )
+    except Exception as exc:
+        log.exception("No se pudo iniciar el listener de teclado")
+        try:
+            stop_stream(stream)
+        except Exception as stop_exc:
+            log.warning("Error al detener stream de audio: %s", stop_exc)
+        raise StartupError(
+            "La tecla configurada para los atajos no es válida o no se pudo "
+            "registrar. Revisa la sección [hotkeys] de config.toml y vuelve a "
+            f"abrir WhisperKey.\n\nDetalle: {exc}"
+        ) from exc
+
+    return stream, listener
+
+
+def _fail_startup(message: str, root, platform, instance_lock) -> None:
+    """Muestra el error al usuario, libera recursos y termina con código 1."""
+    try:
+        from tkinter import messagebox
+
+        messagebox.showerror("WhisperKey", message, parent=root)
+    except Exception as exc:
+        log.warning("No se pudo mostrar el diálogo de error: %s", exc)
+    try:
+        platform.release_single_instance_lock(instance_lock)
+    except Exception as exc:
+        log.warning("Error al liberar el lock de instancia única: %s", exc)
+    try:
+        root.destroy()
+    except Exception:
+        pass
+    sys.exit(1)
+
+
 def main() -> None:
     # Ocultar consola en Windows cuando corre desde pythonw.exe (sin consola).
     # Si se ejecuta desde python.exe, preservar la consola para poder debuguear.
@@ -93,8 +152,13 @@ def main() -> None:
         config = config_module.load_config(str(config_path))
     except ValueError as exc:
         log.error("Configuración inválida: %s", exc)
-        platform.release_single_instance_lock(instance_lock)
-        sys.exit(1)
+        _fail_startup(
+            f"La configuración no es válida: {exc}\n\n"
+            f"Corrige {config_path} y vuelve a abrir WhisperKey.",
+            root,
+            platform,
+            instance_lock,
+        )
 
     if first_run and sys.platform == "darwin":
         log.warning(
@@ -126,8 +190,13 @@ def main() -> None:
         config = config_module.load_config(str(config_path))
     except ValueError as exc:
         log.error("Configuración inválida: %s", exc)
-        platform.release_single_instance_lock(instance_lock)
-        sys.exit(1)
+        _fail_startup(
+            f"La configuración no es válida: {exc}\n\n"
+            f"Corrige {config_path} y vuelve a abrir WhisperKey.",
+            root,
+            platform,
+            instance_lock,
+        )
 
     sounds.set_enabled(config["audio"].get("notification_sounds", True))
 
@@ -155,6 +224,28 @@ def main() -> None:
     queue_maxsize = config["audio"].get("queue_maxsize", 100)
     state = AppState(audio_queue_maxsize=queue_maxsize)
     overlay = RecordingOverlay(config)
+
+    def _do_load() -> None:
+        threading.Thread(
+            target=load_model,
+            args=(state, config, sounds, overlay),
+            daemon=True,
+        ).start()
+
+    # Audio stream (siempre activo) y listener de teclado. Se inician antes del
+    # worker y del loader para que un fallo salga limpio, sin un servidor a medio
+    # arrancar que haya que desmontar.
+    try:
+        stream, listener = _start_input(
+            state,
+            config,
+            overlay,
+            sounds,
+            on_load=_do_load,
+            on_unload=lambda: unload_model(state),
+        )
+    except StartupError as exc:
+        _fail_startup(str(exc), root, platform, instance_lock)
 
     # ------------------------------------------------------------------
     # Splash screen
@@ -191,26 +282,6 @@ def main() -> None:
         daemon=True,
     )
     loader.start()
-
-    def _do_load() -> None:
-        threading.Thread(
-            target=load_model,
-            args=(state, config, sounds, overlay),
-            daemon=True,
-        ).start()
-
-    # 3. Audio stream — siempre activo
-    stream = start_stream(state, config, overlay)
-
-    # 4. Keyboard listener
-    listener = start_listener(
-        state,
-        config,
-        overlay,
-        sounds,
-        on_load=_do_load,
-        on_unload=lambda: unload_model(state),
-    )
 
     # 5. Tray — daemon thread (no bloquea main thread)
     def _on_quit(icon=None) -> None:

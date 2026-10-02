@@ -283,6 +283,29 @@ class TestValidation:
         with pytest.raises(ValueError, match="language"):
             config_module._validate(self._config(transcription={"language": 42}))
 
+    def test_rejects_unknown_hotkey_name(self) -> None:
+        with pytest.raises(ValueError, match="hotkeys.ptt"):
+            config_module._validate(self._config(hotkeys={"ptt": "not_a_key"}))
+
+    def test_rejects_unknown_toggle_and_optional_hotkeys(self) -> None:
+        for name in ("toggle", "load_model_key", "cancel"):
+            with pytest.raises(ValueError, match=f"hotkeys.{name}"):
+                config_module._validate(self._config(hotkeys={name: "nope_key"}))
+
+    def test_rejects_multi_key_toggle_list(self) -> None:
+        with pytest.raises(ValueError, match="hotkeys.toggle"):
+            config_module._validate(
+                self._config(hotkeys={"toggle": ["ctrl", "alt", "d"]})
+            )
+
+    def test_accepts_single_element_toggle_list(self) -> None:
+        config_module._validate(self._config(hotkeys={"toggle": ["f10"]}))
+
+    def test_accepts_empty_optional_hotkeys(self) -> None:
+        config_module._validate(
+            self._config(hotkeys={"load_model_key": "", "cancel": ""})
+        )
+
 
 class TestDefaultTemplate:
     """write_config only persists keys present in DEFAULT_TOML_CONTENT."""
