@@ -1,5 +1,71 @@
 # Changelog
 
+## v1.5.0 — Clearer when something goes wrong, sturdier when hardware changes
+
+### Fixed — failures that used to be silent or destructive
+
+- **The app no longer vanishes at startup.** A missing microphone or an invalid
+  hotkey in `config.toml` used to kill the windowed app without a word, on every
+  login. It now explains what is wrong and exits cleanly.
+- **The microphone you pick is remembered.** `config.toml` had no slot for it, so
+  the choice made in Settings or the welcome wizard was dropped on save.
+- **`config.toml` can no longer be corrupted by a setting.** Strings are escaped,
+  writes are atomic, and an unreadable file is backed up to `config.toml.bak` and
+  replaced with defaults instead of preventing startup.
+- **Your clipboard is safe.** If it held an image or files, dictating wiped it.
+  A dictation is also saved to history before it is pasted, so a failed paste no
+  longer loses it, and the log records its length instead of its text.
+- **Unplugging the microphone, switching to a Bluetooth headset or waking from
+  sleep no longer leaves the app deaf.** The input stream is reopened
+  automatically.
+- **A hung speech engine recovers.** It is restarted once instead of blocking
+  every later dictation for minutes; the timeout now scales with the recording.
+  Unloading the model or quitting can no longer leave an orphan engine behind,
+  and loopback traffic ignores system proxies.
+- **Global hotkeys stay alive when the model is unloaded.** The unload ran inside
+  the keyboard hook, and Windows drops hooks that stall.
+- **Download progress is real.** It always showed 0% in the installed app.
+  Interrupted downloads no longer leave large `.part` files behind.
+- **The welcome wizard is marked as completed after a normal run.** It could
+  reappear on every launch.
+
+### Changed — easier to understand
+
+- The tray icon shows an **error state** when the speech model cannot be loaded,
+  with a **"Reintentar carga"** action and a plain explanation (no connection,
+  no disk space, or other). Pressing the dictation key before the model is ready
+  says so instead of only beeping.
+- The welcome wizard says **what will be downloaded, how big it is, and that
+  internet is needed only the first time**. The splash screen shows megabytes.
+  Computers without an NVIDIA graphics card get the `small` model by default
+  instead of a 3 GB model that was very slow on the processor.
+- The microphone test gives a **real verdict** (good, too quiet, or no sound,
+  with where to check Windows permissions), and the wizard explains that
+  WhisperKey lives in the system tray.
+- Settings use **plain language**: model choices show speed and size, dictation
+  modes are "Mantener para hablar" and "Pulsar para empezar y terminar", options
+  that could break transcription are hidden, fields are validated, clearing the
+  history asks first, and a restart is requested only when a change needs it —
+  with a **"Reiniciar ahora"** button.
+- Updates: the dialog is in Spanish, has a **"Más tarde"** button, downloads
+  without freezing, and only installs a download whose SHA-256 checksum matches.
+
+### Changed — new icons
+
+- **Tray states differ by shape**, not only by color: outlined (idle), spinner
+  badge (loading), solid (ready), warning badge (error). The glyph is a
+  microphone legible at 16 px, and it switches between light and dark variants
+  to match the taskbar theme.
+- The **application icon** now contains every Windows size (it only had 16×16,
+  so the program, shortcuts and installer looked blurry) and uses the brand
+  colors. The installer and uninstaller use it too.
+- Higher contrast for secondary text and borders in Settings.
+
+### Removed
+
+- Leftover scripts and installer steps from the old faster-whisper engine
+  (including the PyTorch download in the developer installer).
+
 ## v1.4.3 — The indicator sits on the taskbar again
 
 ### Fixed
