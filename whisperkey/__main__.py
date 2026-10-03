@@ -16,6 +16,7 @@ from whisperkey.hotkeys import start_listener
 from whisperkey.injection import inject_text
 from whisperkey.overlay import RecordingOverlay
 from whisperkey.platform import get_platform
+from whisperkey.restart import acquire_lock_for_start
 from whisperkey.state import AppState
 from whisperkey.transcription import load_model, transcription_worker, unload_model
 from whisperkey.tray import start_tray
@@ -123,7 +124,9 @@ def main() -> None:
     # Single Instance Lock
     # ------------------------------------------------------------------
     platform = get_platform()
-    is_single, instance_lock = platform.acquire_single_instance_lock()
+    # After "Reiniciar ahora" the previous instance is still shutting down and
+    # holds the lock for a moment: a restart waits for it, a normal launch doesn't.
+    is_single, instance_lock = acquire_lock_for_start(platform)
     if not is_single:
         log.warning("WhisperKey ya se encuentra en ejecución. Saliendo de la segunda instancia.")
         sys.exit(0)

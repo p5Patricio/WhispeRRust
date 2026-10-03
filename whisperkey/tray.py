@@ -97,10 +97,36 @@ def start_tray(
         if master is not None:
             master.after(0, _open_settings)
 
+    def _restart() -> None:
+        """Start a replacement process, then shut this one down cleanly.
+
+        The replacement waits for the single-instance lock, which the normal
+        quit path releases. If it cannot be started the app keeps running and
+        the error reaches the settings window.
+        """
+        from whisperkey.restart import spawn_replacement
+
+        spawn_replacement()
+        # on_quit joins worker threads: keep that off the Tk thread.
+        threading.Thread(
+            target=_quit, args=(icon, None), daemon=True, name="restart-quit"
+        ).start()
+
     def _open_settings() -> None:
         try:
+            from whisperkey import config as config_module
             from whisperkey.settings_gui import SettingsGUI
-            SettingsGUI(master=master, config=config)
+
+            # Show what is saved (a change postponed with "Más tarde" must not
+            # look lost) but compare against what the app is running with.
+            try:
+                saved = config_module.load_config()
+            except Exception as exc:
+                logger.warning("No se pudo releer la configuración: %s", exc)
+                saved = config
+            SettingsGUI(
+                master=master, config=saved, on_restart=_restart, running_config=config
+            )
         except Exception as exc:
             logger.warning("No se pudo abrir SettingsGUI: %s", exc)
 

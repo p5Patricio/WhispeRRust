@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import tkinter as tk
+from tkinter import messagebox
 from typing import Callable
 from PIL import Image
 
@@ -22,57 +23,32 @@ import sounddevice as sd
 
 from whisperkey import theme
 from whisperkey import config as config_module
+from whisperkey import settings_model as model
+from whisperkey.downloads import format_progress
 from whisperkey.history import clear, get_entries
+from whisperkey.keys import captured_key_name, friendly_key_name, is_valid_key
 from whisperkey.platform import get_platform
 
 log = logging.getLogger(__name__)
 
-_MODEL_OPTIONS_DISPLAY = [
-    "Automático (Detección automática)",
-    "Tiny (Muy rápido, ~1GB VRAM)",
-    "Base (Rápido, ~1GB VRAM)",
-    "Small (Recomendado, ~2GB VRAM)",
-    "Medium (Preciso, ~5GB VRAM)",
-    "Large-v3 (Máxima calidad, ~10GB VRAM)"
-]
-_MODEL_DISPLAY_TO_CFG = {
-    "Automático (Detección automática)": "auto",
-    "Tiny (Muy rápido, ~1GB VRAM)": "tiny",
-    "Base (Rápido, ~1GB VRAM)": "base",
-    "Small (Recomendado, ~2GB VRAM)": "small",
-    "Medium (Preciso, ~5GB VRAM)": "medium",
-    "Large-v3 (Máxima calidad, ~10GB VRAM)": "large-v3"
-}
-_MODEL_CFG_TO_DISPLAY = {v: k for k, v in _MODEL_DISPLAY_TO_CFG.items()}
+# Tab names are used both to create the tabs and to look them up.
+_TAB_MODEL = "Modelo"
+_TAB_AUDIO = "Audio"
+_TAB_HOTKEYS = "Atajos de teclado"
+_TAB_OVERLAY = "Indicador"
+_TAB_HISTORY = "Historial"
+_TAB_SYSTEM = "Sistema"
 
-_DEVICE_OPTIONS_DISPLAY = [
-    "Automático (Detección automática)",
-    "CUDA (GPU NVIDIA - Recomendado)",
-    "CPU (Procesador - Lento)",
-    "MPS (Apple Silicon macOS)"
-]
-_DEVICE_DISPLAY_TO_CFG = {
-    "Automático (Detección automática)": "auto",
-    "CUDA (GPU NVIDIA - Recomendado)": "cuda",
-    "CPU (Procesador - Lento)": "cpu",
-    "MPS (Apple Silicon macOS)": "mps"
-}
-_DEVICE_CFG_TO_DISPLAY = {v: k for k, v in _DEVICE_DISPLAY_TO_CFG.items()}
+_DEFAULT_MIC = "Predeterminado del sistema"
+# Width available to the text of a setting row: the control sits on the right.
+_ROW_TEXT_WRAP = 290
 
-_COMPUTE_OPTIONS_DISPLAY = [
-    "float16 (Máxima calidad - GPU potente)",
-    "int8_float16 (Balanceado - Recomendado)",
-    "int8 (Baja VRAM)",
-    "float32 (Solo CPU / Depuración)"
-]
-_COMPUTE_DISPLAY_TO_CFG = {
-    "float16 (Máxima calidad - GPU potente)": "float16",
-    "int8_float16 (Balanceado - Recomendado)": "int8_float16",
-    "int8 (Baja VRAM)": "int8",
-    "float32 (Solo CPU / Depuración)": "float32"
-}
-_COMPUTE_CFG_TO_DISPLAY = {v: k for k, v in _COMPUTE_DISPLAY_TO_CFG.items()}
-_POSITION_OPTIONS = ["bottom-right", "bottom-left", "top-right", "top-left"]
+
+def _first_key(value) -> str:
+    """Primera tecla de un valor de config que puede ser una lista (toggle)."""
+    if isinstance(value, (list, tuple)):
+        return value[0] if value else ""
+    return value
 
 
 class _KeyCaptureDialog:
@@ -81,19 +57,24 @@ class _KeyCaptureDialog:
     def __init__(self, parent: tk.Tk | tk.Toplevel, on_captured: Callable[[str], None]) -> None:
         self._on_captured = on_captured
         self._listener: kb.Listener | None = None
+        self._finished = False
 
-        self._window = tk.Toplevel(parent)
-        self._window.title("Capturar tecla")
-        self._window.geometry("300x120")
+        self._window = tk.Toplevel(parent, bg=theme.BG_BASE)
+        self._window.title("Elegir tecla")
+        self._window.geometry("340x130")
         self._window.resizable(False, False)
         self._window.transient(parent)
         self._window.grab_set()
 
-        tk.Label(self._window, text="Presioná la tecla que querés asignar...", font=("Segoe UI", 12)).pack(pady=10)
+        tk.Label(
+            self._window, text="Presiona la tecla que quieras usar...",
+            font=(theme.FONT_FAMILY, 12), fg=theme.TEXT, bg=theme.BG_BASE,
+        ).pack(pady=(theme.SPACE_MD, theme.SPACE_SM))
         self._status = tk.Label(
             self._window, text="Esperando...",
             font=(theme.FONT_FAMILY, 10, "italic"),
             fg=theme.TEXT_MUTED, bg=theme.BG_BASE,
+            wraplength=300,
         )
         self._status.pack(pady=5)
 
@@ -103,14 +84,20 @@ class _KeyCaptureDialog:
         self._listener.start()
 
     def _on_press(self, key) -> None:
-        try:
-            key_str = key.char
-        except AttributeError:
-            key_str = str(key).replace("Key.", "")
-        self._status.configure(text=f"Capturada: {key_str}")
+        if self._finished:
+            return
+        key_str = captured_key_name(key)
+        if key_str is None or not is_valid_key(key_str):
+            # Keep listening: closing silently left the field unchanged and the
+            # user wondering whether the press had registered.
+            self._status.configure(text="Esa tecla no se puede usar. Prueba con otra.")
+            return
+        self._finished = True
+        self._status.configure(text=f"Elegida: {friendly_key_name(key_str)}")
         self._window.after(200, lambda: self._close(key_str))
 
     def _close(self, key_str: str | None = None) -> None:
+        self._finished = True
         if self._listener is not None:
             self._listener.stop()
             self._listener = None
@@ -120,17 +107,32 @@ class _KeyCaptureDialog:
 
 
 class SettingsGUI:
-    """Ventana de configuración con pestañas (Modelo, Audio, Hotkeys, Overlay, Historial, Sistema).
+    """Ventana de configuración con pestañas (Modelo, Audio, Atajos de teclado, Indicador, Historial, Sistema).
 
     Si *customtkinter* no está disponible, la ventana no se crea.
+
+    *config* son los valores que se muestran. *running_config* es la
+    configuración con la que arrancó la aplicación (por defecto, la misma):
+    sirve para saber si un cambio guardado todavía necesita reiniciar, incluso
+    uno que se guardó antes y se pospuso. *on_restart* reinicia la aplicación;
+    sin él sólo se avisa de que hace falta reiniciar.
     """
 
-    def __init__(self, master: tk.Tk | None = None, config: dict | None = None) -> None:
+    def __init__(
+        self,
+        master: tk.Tk | None = None,
+        config: dict | None = None,
+        on_restart: Callable[[], None] | None = None,
+        running_config: dict | None = None,
+    ) -> None:
         if ctk is None:
             log.warning("customtkinter no disponible; settings GUI desactivado")
             return
 
         self._config = config or config_module.load_config()
+        self._running_config = running_config or self._config
+        self._on_restart = on_restart
+        self._save_status_job = None
         self._master = master
         self._mic_test_thread = None
         self._stop_mic_test_event = threading.Event()
@@ -185,12 +187,10 @@ class SettingsGUI:
             self._tabview = ctk.CTkTabview(self._window, width=620, height=470, command=self._on_tab_change)
         self._tabview.pack(pady=10, padx=20, fill="both", expand=True)
 
-        self._tabview.add("Modelo")
-        self._tabview.add("Audio")
-        self._tabview.add("Hotkeys")
-        self._tabview.add("Overlay")
-        self._tabview.add("Historial")
-        self._tabview.add("Sistema")
+        for name in (
+            _TAB_MODEL, _TAB_AUDIO, _TAB_HOTKEYS, _TAB_OVERLAY, _TAB_HISTORY, _TAB_SYSTEM,
+        ):
+            self._tabview.add(name)
 
         self._build_model_tab()
         self._build_audio_tab()
@@ -199,8 +199,14 @@ class SettingsGUI:
         self._build_history_tab()
         self._build_system_tab()
 
+        self._save_status = ctk.CTkLabel(
+            self._window, text="", font=theme.font(theme.SIZE_SMALL),
+            text_color=theme.SUCCESS,
+        )
+        self._save_status.pack()
+
         btn_frame = ctk.CTkFrame(self._window, fg_color="transparent")
-        btn_frame.pack(pady=10)
+        btn_frame.pack(pady=(0, 10))
 
         ctk.CTkButton(
             btn_frame, text="Guardar cambios", command=self._on_save, width=150, height=36,
@@ -284,16 +290,15 @@ class SettingsGUI:
         row.pack(fill="x", padx=theme.SPACE_LG, pady=(0, theme.SPACE_MD))
         textos = ctk.CTkFrame(row, fg_color="transparent")
         textos.pack(side="left", fill="x", expand=True)
-        # El texto se recorta antes que el control de la derecha.
-        row.pack_propagate(False)
-        row.configure(height=46)
+        # La fila crece con el texto: con alto fijo, una pista de dos líneas
+        # quedaba cortada. El texto se parte antes de pisar el control.
         ctk.CTkLabel(
-            textos, text=label, anchor="w",
+            textos, text=label, anchor="w", justify="left", wraplength=_ROW_TEXT_WRAP,
             font=theme.font(theme.SIZE_BODY), text_color=theme.TEXT,
         ).pack(fill="x")
         if hint:
             ctk.CTkLabel(
-                textos, text=hint, anchor="w", justify="left",
+                textos, text=hint, anchor="w", justify="left", wraplength=_ROW_TEXT_WRAP,
                 font=theme.font(theme.SIZE_SMALL), text_color=theme.TEXT_MUTED,
             ).pack(fill="x")
         return row
@@ -325,7 +330,7 @@ class SettingsGUI:
         return dot, title, detail
 
     def _update_model_info(self, _=None) -> None:
-        model_name = _MODEL_DISPLAY_TO_CFG.get(self._model_combo.get(), "auto")
+        model_name = model.model_value(self._model_combo.get(), self._model_choices)
         device_name, _ = get_platform().detect_gpu()
 
         temp_config = {
@@ -338,18 +343,14 @@ class SettingsGUI:
         if model_name == "auto":
             from whisperkey.config import detect_optimal_model
             resolved = detect_optimal_model(temp_config)
-            resolved_text = f"Automático (Detectado: {resolved.upper()})"
+            resolved_text = f"Automático: se usará «{resolved}»"
         else:
             resolved = model_name
-            resolved_text = model_name.upper()
+            resolved_text = f"«{model_name}»"
 
         downloaded = config_module.is_model_downloaded(resolved)
-        if downloaded:
-            status_text = "Descargado y listo para dictar."
-            status_color = theme.SUCCESS
-        else:
-            status_text = "Se descargará la próxima vez que abras la aplicación."
-            status_color = theme.WARNING
+        status_text = model.model_status_text(resolved, downloaded)
+        status_color = theme.SUCCESS if downloaded else theme.WARNING
 
         # El color vive sólo en el punto; el texto se queda en la paleta base
         # para que la ventana no se llene de colores compitiendo entre sí.
@@ -360,23 +361,24 @@ class SettingsGUI:
     def _build_model_tab(self) -> None:
         """Pestaña Modelo: elección del modelo y estado de descarga."""
         assert ctk is not None
-        tab = self._tabview.tab("Modelo")
+        tab = self._tabview.tab(_TAB_MODEL)
         model_cfg = self._config.get("model", {})
         tab = self._body(tab)
 
         self._section(
-            tab, "Modelo de transcripción",
-            "Los modelos grandes entienden mejor el Spanglish y los términos técnicos.\n"
-            "Los chicos responden más rápido y ocupan menos memoria.",
+            tab, "Reconocimiento de voz",
+            "Los modelos más grandes entienden mejor las mezclas de español e inglés "
+            "y los términos técnicos.\n"
+            "Los más pequeños responden más rápido y ocupan menos espacio.",
         )
 
+        current_model = model_cfg.get("name", "auto")
+        self._model_choices = model.model_choices(current_model)
         self._model_combo = ctk.CTkComboBox(
-            tab, values=_MODEL_OPTIONS_DISPLAY, height=36,
+            tab, values=[label for _, label in self._model_choices], height=36,
             command=self._update_model_info, font=theme.font(),
         )
-        self._model_combo.set(
-            _MODEL_CFG_TO_DISPLAY.get(model_cfg.get("name", "auto"), _MODEL_CFG_TO_DISPLAY["auto"])
-        )
+        self._model_combo.set(model.model_label(current_model))
         self._model_combo.pack(fill="x", padx=theme.SPACE_LG)
 
         self._model_dot, self._model_status_title, self._model_status_detail = (
@@ -400,31 +402,31 @@ class SettingsGUI:
     def _build_audio_tab(self) -> None:
         """Pestaña Audio: micrófono, sonidos y parámetros de captura."""
         assert ctk is not None
-        tab = self._tabview.tab("Audio")
+        tab = self._tabview.tab(_TAB_AUDIO)
         audio_cfg = self._config.get("audio", {})
         tab = self._body(tab)
 
         self._section(
             tab, "Entrada de audio",
-            "Elegí el micrófono y comprobá que WhisperKey te esté escuchando.",
+            "Elige el micrófono y comprueba que WhisperKey te escucha.",
         )
 
         try:
             import sounddevice as sd
             devices = sd.query_devices()
-            input_devices = ["Predeterminado del sistema"]
+            input_devices = [_DEFAULT_MIC]
             for dev in devices:
                 if dev["max_input_channels"] > 0 and dev["name"] not in input_devices:
                     input_devices.append(dev["name"])
         except Exception:
-            input_devices = ["Predeterminado del sistema"]
+            input_devices = [_DEFAULT_MIC]
 
         self._device_audio_combo = ctk.CTkComboBox(
             tab, values=input_devices, height=34, font=theme.font(theme.SIZE_SMALL)
         )
         current_device = audio_cfg.get("device", "")
         self._device_audio_combo.set(
-            current_device if current_device in input_devices else "Predeterminado del sistema"
+            current_device if current_device in input_devices else _DEFAULT_MIC
         )
         self._device_audio_combo.pack(fill="x", padx=theme.SPACE_LG, pady=(0, theme.SPACE_MD))
 
@@ -443,58 +445,51 @@ class SettingsGUI:
 
         fila = self._field(
             tab, "Sonidos de notificación",
-            "Avisos al empezar, cortar y entregar el dictado.",
+            "Avisos al empezar, terminar y pegar el dictado.",
         )
         self._sounds_enabled = ctk.CTkSwitch(fila, text="")
         if audio_cfg.get("notification_sounds", True):
             self._sounds_enabled.select()
         self._sounds_enabled.pack(side="right")
 
+        # La frecuencia de muestreo y el tamaño de la cola no se ofrecen: el
+        # audio se envía al motor con esa frecuencia, y cambiarla lo rompe.
         self._section(
-            tab, "Captura avanzada",
+            tab, "Opciones avanzadas",
             "No hace falta tocar esto salvo que tengas problemas de audio.",
         )
 
-        fila = self._field(tab, "Frecuencia de muestreo", "En hercios. Whisper espera 16000.")
-        self._sample_rate = ctk.CTkEntry(fila, width=110, height=32, justify="center")
-        self._sample_rate.insert(0, str(audio_cfg.get("sample_rate", 16000)))
-        self._sample_rate.pack(side="right")
-
-        fila = self._field(tab, "Canales", "1 = mono, recomendado. 2 = estéreo se mezcla a mono.")
+        fila = self._field(
+            tab, model.FIELD_CHANNELS,
+            "1 = mono (recomendado). 2 = estéreo, se mezcla a mono.",
+        )
         self._channels = ctk.CTkEntry(fila, width=110, height=32, justify="center")
         self._channels.insert(0, str(audio_cfg.get("channels", 1)))
         self._channels.pack(side="right")
 
-        fila = self._field(
-            tab, "Tamaño de la cola",
-            "Bloques de audio en espera antes de descartar.",
-        )
-        self._queue_maxsize = ctk.CTkEntry(fila, width=110, height=32, justify="center")
-        self._queue_maxsize.insert(0, str(audio_cfg.get("queue_maxsize", 100)))
-        self._queue_maxsize.pack(side="right")
-
     def _build_hotkeys_tab(self) -> None:
-        """Pestaña Hotkeys: teclas de dictado, cancelación y modelo."""
+        """Pestaña Atajos de teclado: teclas de dictado, cancelación y reconocimiento de voz."""
         assert ctk is not None
-        tab = self._tabview.tab("Hotkeys")
+        tab = self._tabview.tab(_TAB_HOTKEYS)
         hotkeys_cfg = self._config.get("hotkeys", {})
         tab = self._body(tab)
 
         self._section(
             tab, "Teclas de dictado",
-            "Push-to-Talk dicta mientras mantenés la tecla. Toggle empieza y "
-            "termina con dos pulsaciones.",
+            f"«{model.FIELD_PTT}» dicta mientras mantienes la tecla presionada. "
+            f"«{model.FIELD_TOGGLE}» empieza con una pulsación y termina con otra.",
         )
 
         def campo(label: str, hint: str, valor: str):
             fila = self._field(tab, label, hint)
             entry = ctk.CTkEntry(fila, width=140, height=32, justify="center")
-            entry.insert(0, valor)
+            # Se muestra el nombre en español; al guardar vuelve al nombre técnico.
+            entry.insert(0, friendly_key_name(valor))
             entry.pack(side="right", padx=(theme.SPACE_SM, 0))
             # width fijo + expand desactivado: el texto de la izquierda cede
             # espacio antes que el control, nunca al revés.
             ctk.CTkButton(
-                fila, text="Capturar", width=90, height=32,
+                fila, text="Elegir tecla", width=100, height=32,
                 command=lambda e=entry: self._capture_key(e),
                 fg_color="transparent", hover_color=theme.BG_HOVER,
                 text_color=theme.TEXT_MUTED, border_width=1, border_color=theme.BORDER,
@@ -502,39 +497,39 @@ class SettingsGUI:
             return entry
 
         self._ptt_entry = campo(
-            "Push-to-Talk", "Mantené presionada mientras hablás.",
-            hotkeys_cfg.get("ptt", "f9"),
+            model.FIELD_PTT, "Mantén presionada la tecla mientras hablas.",
+            _first_key(hotkeys_cfg.get("ptt", "f9")),
         )
         self._toggle_entry = campo(
-            "Toggle", "Una pulsación empieza, otra termina.",
-            hotkeys_cfg.get("toggle", "f10"),
+            model.FIELD_TOGGLE, "Una pulsación empieza a grabar y otra termina.",
+            _first_key(hotkeys_cfg.get("toggle", "f10")),
         )
         self._cancel_entry = campo(
-            "Cancelar dictado",
-            "Descarta lo grabado sin transcribir.",
+            model.FIELD_CANCEL,
+            "Descarta lo grabado sin transcribirlo.",
             hotkeys_cfg.get("cancel", "esc"),
         )
 
         self._section(
             tab, "Avanzado",
-            "Dejar vacío para desactivar la tecla.",
+            "Déjalo vacío para desactivar la tecla.",
         )
         self._load_model_entry = campo(
-            "Cargar o liberar el modelo",
-            "Libera la memoria del motor sin cerrar la aplicación.",
+            model.FIELD_LOAD_MODEL,
+            "Libera la memoria del programa sin cerrar la aplicación.",
             hotkeys_cfg.get("load_model_key", ""),
         )
 
     def _build_overlay_tab(self) -> None:
-        """Pestaña Overlay: visibilidad y apariencia del indicador."""
+        """Pestaña Indicador: visibilidad y apariencia del indicador en pantalla."""
         assert ctk is not None
-        tab = self._tabview.tab("Overlay")
+        tab = self._tabview.tab(_TAB_OVERLAY)
         overlay_cfg = self._config.get("overlay", {})
         tab = self._body(tab)
 
         self._section(
             tab, "Indicador en pantalla",
-            "La píldora que muestra si WhisperKey está escuchando o transcribiendo.",
+            "Una etiqueta pequeña que muestra si WhisperKey está escuchando o escribiendo.",
         )
 
         fila = self._field(
@@ -548,13 +543,13 @@ class SettingsGUI:
 
         fila = self._field(tab, "Posición", "Esquina de la pantalla donde aparece.")
         self._position_combo = ctk.CTkComboBox(
-            fila, values=_POSITION_OPTIONS, width=190, height=32,
-            font=theme.font(theme.SIZE_SMALL),
+            fila, values=[label for _, label in model.POSITION_CHOICES],
+            width=190, height=32, font=theme.font(theme.SIZE_SMALL),
         )
-        self._position_combo.set(overlay_cfg.get("position", "bottom-right"))
+        self._position_combo.set(model.position_label(overlay_cfg.get("position", "bottom-right")))
         self._position_combo.pack(side="right")
 
-        fila = self._field(tab, "Opacidad", "Cuánto se transparenta sobre lo que tenés detrás.")
+        fila = self._field(tab, "Opacidad", "Cuánto se transparenta sobre lo que tienes detrás.")
         self._opacity_label = ctk.CTkLabel(
             fila, text="", width=42,
             font=theme.font(theme.SIZE_SMALL), text_color=theme.TEXT_MUTED,
@@ -568,7 +563,7 @@ class SettingsGUI:
             command=lambda v: self._opacity_label.configure(text=f"{v:.2f}")
         )
 
-        fila = self._field(tab, "Tamaño de la fuente", "En puntos.")
+        fila = self._field(tab, model.FIELD_FONT_SIZE, "Tamaño de las letras del indicador.")
         self._font_size = ctk.CTkEntry(fila, width=110, height=32, justify="center")
         self._font_size.insert(0, str(overlay_cfg.get("font_size", 14)))
         self._font_size.pack(side="right")
@@ -576,29 +571,38 @@ class SettingsGUI:
     def _build_history_tab(self) -> None:
         """Pestaña Historial: transcripciones previas, guardadas localmente."""
         assert ctk is not None
-        tab = self._tabview.tab("Historial")
-
-        entries = get_entries(limit=100)
+        tab = self._tabview.tab(_TAB_HISTORY)
 
         encabezado = self._section(
             tab, "Dictados recientes",
-            "Se guardan sólo en tu equipo, nunca salen de acá.",
+            "Se guardan solo en tu equipo y nunca salen de él.",
         )
         ctk.CTkButton(
-            encabezado, text="Limpiar", command=self._clear_history, width=90, height=30,
+            encabezado, text="Borrar historial", command=self._clear_history, width=120, height=30,
             fg_color="transparent", hover_color=theme.BG_HOVER,
             text_color=theme.TEXT_MUTED, border_width=1, border_color=theme.BORDER,
         ).place(relx=1.0, rely=0.0, anchor="ne")
 
-        lista = ctk.CTkScrollableFrame(
+        self._history_list = ctk.CTkScrollableFrame(
             tab, fg_color=theme.BG_ELEVATED,
             border_width=1, border_color=theme.BORDER,
         )
-        lista.pack(padx=theme.SPACE_LG, pady=(0, theme.SPACE_LG), fill="both", expand=True)
+        self._history_list.pack(
+            padx=theme.SPACE_LG, pady=(0, theme.SPACE_LG), fill="both", expand=True
+        )
+        self._populate_history()
 
+    def _populate_history(self) -> None:
+        """Rellena la lista de dictados desde el historial guardado."""
+        assert ctk is not None
+        lista = self._history_list
+        for child in lista.winfo_children():
+            child.destroy()
+
+        entries = get_entries(limit=100)
         if not entries:
             ctk.CTkLabel(
-                lista, text="Todavía no dictaste nada.",
+                lista, text="Todavía no has dictado nada.",
                 font=theme.font(theme.SIZE_BODY), text_color=theme.TEXT_MUTED,
             ).pack(pady=theme.SPACE_XL)
             return
@@ -639,27 +643,39 @@ class SettingsGUI:
             log.warning("No se pudo copiar al clipboard: %s", exc)
 
     def _clear_history(self) -> None:
+        """Borra el historial tras confirmar, sin reconstruir la ventana.
+
+        Reconstruirla descartaba lo que el usuario había editado y todavía no
+        había guardado en las demás pestañas.
+        """
+        confirmed = messagebox.askyesno(
+            "Borrar historial",
+            "¿Quieres borrar todos los dictados guardados?\n"
+            "Esta acción no se puede deshacer.",
+            parent=self._window,
+        )
+        if not confirmed:
+            return
         clear()
-        if self._window is not None:
-            self._window.destroy()
-            SettingsGUI(master=self._master, config=self._config)
+        self._populate_history()
 
     def _build_system_tab(self) -> None:
         """Pestaña Sistema: arranque automático e información de la versión."""
         assert ctk is not None
-        tab = self._body(self._tabview.tab("Sistema"))
+        tab = self._body(self._tabview.tab(_TAB_SYSTEM))
 
         platform = get_platform()
 
         self._section(
             tab, "Arranque",
-            "WhisperKey vive en la bandeja del sistema y no consume nada mientras "
-            "no dictás.",
+            "WhisperKey vive en la bandeja del sistema, junto al reloj. En Windows 11 "
+            "puede estar escondido bajo la flecha «^». Casi no consume recursos "
+            "mientras no dictas.",
         )
 
         fila = self._field(
-            tab, "Iniciar con el sistema",
-            "Crea un lanzador en la carpeta de inicio de tu equipo.",
+            tab, "Iniciar con el equipo",
+            "WhisperKey se abrirá solo cada vez que enciendas tu equipo.",
         )
         self._autostart_var = tk.BooleanVar(value=platform.is_autostart_enabled())
         self._autostart_check = ctk.CTkSwitch(
@@ -681,14 +697,14 @@ class SettingsGUI:
 
         detalles = [
             ("Versión", version),
-            ("Motor", "whisper.cpp (local)"),
+            ("Reconocimiento de voz", "Whisper (en tu equipo)"),
             ("Privacidad", "El audio nunca sale de tu equipo"),
         ]
         for etiqueta, valor in detalles:
             linea = ctk.CTkFrame(interior, fg_color="transparent")
             linea.pack(fill="x", pady=1)
             ctk.CTkLabel(
-                linea, text=etiqueta, anchor="w", width=90,
+                linea, text=etiqueta, anchor="w", width=150,
                 font=theme.font(theme.SIZE_SMALL), text_color=theme.TEXT_MUTED,
             ).pack(side="left")
             ctk.CTkLabel(
@@ -703,81 +719,170 @@ class SettingsGUI:
 
         def on_captured(key_str: str) -> None:
             entry.delete(0, "end")
-            entry.insert(0, key_str)
+            entry.insert(0, friendly_key_name(key_str))
 
         _KeyCaptureDialog(self._window, on_captured)
 
+    def _open_dialog(self, title: str, text: str, width: int = 440):
+        """Ventana modal pequeña con *text*; el llamador agrega los botones."""
+        assert ctk is not None
+        lines = sum(max(1, -(-len(line) // 55)) for line in text.split("\n"))
+        dialog = ctk.CTkToplevel(self._window)
+        dialog.title(title)
+        dialog.geometry(f"{width}x{110 + 21 * lines}")
+        dialog.resizable(False, False)
+        dialog.transient(self._window)
+        try:
+            dialog.grab_set()
+        except tk.TclError:  # ventana aún no visible
+            pass
+        ctk.CTkLabel(
+            dialog, text=text, justify="left", anchor="w", wraplength=width - 48,
+            font=theme.font(theme.SIZE_BODY), text_color=theme.TEXT,
+        ).pack(fill="x", padx=theme.SPACE_LG, pady=(theme.SPACE_LG, theme.SPACE_MD))
+        return dialog
+
+    def _show_message(self, title: str, text: str) -> None:
+        """Aviso con un solo botón."""
+        assert ctk is not None
+        dialog = self._open_dialog(title, text)
+        ctk.CTkButton(dialog, text="Entendido", command=dialog.destroy, width=120).pack(
+            pady=(0, theme.SPACE_MD)
+        )
+
+    def _show_restart_prompt(self, changes: list[str]) -> None:
+        """Avisa que hay cambios que necesitan reiniciar y ofrece hacerlo ahora."""
+        assert ctk is not None
+        lista = "\n".join(f"• {cambio}" for cambio in changes)
+        if self._on_restart is None:
+            dialog = self._open_dialog(
+                "Cambios guardados",
+                "Guardamos tus cambios. Se aplicarán la próxima vez que abras "
+                f"WhisperKey.\n\nCambiaste:\n{lista}",
+            )
+            ctk.CTkButton(dialog, text="Entendido", command=dialog.destroy, width=120).pack(
+                pady=(0, theme.SPACE_MD)
+            )
+            return
+
+        dialog = self._open_dialog(
+            "Cambios guardados",
+            "Guardamos tus cambios. Para que se apliquen, WhisperKey tiene que "
+            f"reiniciarse.\n\nCambiaste:\n{lista}",
+        )
+        botones = ctk.CTkFrame(dialog, fg_color="transparent")
+        botones.pack(pady=(0, theme.SPACE_MD))
+
+        def reiniciar() -> None:
+            dialog.destroy()
+            self._restart_now()
+
+        ctk.CTkButton(botones, text="Reiniciar ahora", command=reiniciar, width=140).pack(
+            side="left", padx=theme.SPACE_SM
+        )
+        ctk.CTkButton(
+            botones, text="Más tarde", command=dialog.destroy, width=110,
+            fg_color="transparent", hover_color=theme.BG_HOVER,
+            text_color=theme.TEXT_MUTED, border_width=1, border_color=theme.BORDER,
+        ).pack(side="left", padx=theme.SPACE_SM)
+
+    def _restart_now(self) -> None:
+        """Reinicia la aplicación; si no se puede, deja todo como estaba."""
+        try:
+            self._on_restart()
+        except Exception:
+            log.exception("No se pudo reiniciar WhisperKey")
+            self._show_message(
+                "No se pudo reiniciar",
+                "WhisperKey no pudo reiniciarse solo. Tus cambios están guardados: "
+                "cierra WhisperKey desde la bandeja del sistema y ábrelo de nuevo.",
+            )
+
+    def _flash_saved(self) -> None:
+        """Confirma el guardado sin abrir una ventana."""
+        if self._save_status_job is not None:
+            self._window.after_cancel(self._save_status_job)
+        self._save_status.configure(text="Cambios guardados.")
+        self._save_status_job = self._window.after(
+            4000, lambda: self._save_status.configure(text="")
+        )
+
     def _on_save(self) -> None:
-        """Persiste la configuración y muestra aviso de reinicio."""
+        """Valida y persiste la configuración; avisa del reinicio sólo si hace falta."""
         assert ctk is not None
         try:
-            model_name = _MODEL_DISPLAY_TO_CFG.get(self._model_combo.get(), "auto")
-            device_name = self._config.get("model", {}).get("device", "auto")
+            checked = model.validate_form({
+                "channels": self._channels.get(),
+                "font_size": self._font_size.get(),
+                "ptt": self._ptt_entry.get(),
+                "toggle": self._toggle_entry.get(),
+                "cancel": self._cancel_entry.get(),
+                "load_model_key": self._load_model_entry.get(),
+            })
+        except model.SettingsInputError as exc:
+            self._show_message("Revisa los datos", str(exc))
+            return
 
+        try:
             selected_audio_device = self._device_audio_combo.get()
-            audio_device_val = "" if selected_audio_device == "Predeterminado del sistema" else selected_audio_device
+            audio_device_val = "" if selected_audio_device == _DEFAULT_MIC else selected_audio_device
 
             updated_values = {
                 "model": {
-                    "name": model_name,
-                    "device": device_name,
+                    "name": model.model_value(self._model_combo.get(), self._model_choices),
+                    "device": self._config.get("model", {}).get("device", "auto"),
                 },
                 "audio": {
-                    "sample_rate": int(self._sample_rate.get()),
-                    "channels": int(self._channels.get()),
-                    "queue_maxsize": int(self._queue_maxsize.get()),
+                    **checked["audio"],
                     "device": audio_device_val,
                     "notification_sounds": bool(self._sounds_enabled.get()),
                 },
-                "hotkeys": {
-                    "ptt": self._ptt_entry.get(),
-                    "toggle": self._toggle_entry.get(),
-                    "load_model_key": self._load_model_entry.get(),
-                    "cancel": self._cancel_entry.get(),
-                },
+                "hotkeys": checked["hotkeys"],
                 "overlay": {
+                    **checked["overlay"],
                     "enabled": bool(self._overlay_enabled.get()),
-                    "position": self._position_combo.get(),
+                    "position": model.position_value(self._position_combo.get()),
                     "opacity": round(float(self._opacity_slider.get()), 2),
-                    "font_size": int(self._font_size.get()),
                 },
             }
             new_config = config_module._deep_merge(self._config, updated_values)
+            config_module._validate(new_config)
             config_module.write_config(config_module.get_config_path(), new_config)
             self._config = new_config
+        except Exception:
+            log.exception("Error al guardar configuración")
+            self._show_message(
+                "No se pudo guardar",
+                "No pudimos guardar los cambios. Inténtalo de nuevo; si sigue "
+                "pasando, cierra WhisperKey y ábrelo otra vez.",
+            )
+            return
 
+        # Sincronizar estado de sonido inmediatamente
+        from whisperkey import sounds
+        sounds.set_enabled(bool(self._sounds_enabled.get()))
 
-            # Sincronizar estado de sonido inmediatamente
-            from whisperkey import sounds
-            sounds.set_enabled(bool(self._sounds_enabled.get()))
-
-            # Manejar inicio automático
+        # Manejar inicio automático
+        try:
             platform = get_platform()
             if getattr(self, "_autostart_var", None) is not None:
                 if self._autostart_var.get():
                     platform.setup_autostart()
                 else:
                     platform.remove_autostart()
+        except Exception:
+            log.exception("Error al cambiar el inicio automático")
+            self._show_message(
+                "Inicio automático",
+                "Guardamos tus cambios, pero no pudimos cambiar el inicio "
+                "automático con el equipo.",
+            )
 
-            dialog = ctk.CTkToplevel(self._window)
-            dialog.title("Configuración guardada")
-            dialog.geometry("350x120")
-            dialog.resizable(False, False)
-            dialog.transient(self._window)
-            dialog.grab_set()
-
-            ctk.CTkLabel(dialog, text="Reiniciar para aplicar cambios", font=ctk.CTkFont(size=14)).pack(pady=15)
-            ctk.CTkButton(dialog, text="Aceptar", command=dialog.destroy, width=100).pack(pady=5)
-        except Exception as exc:
-            log.exception("Error al guardar configuración")
-            dialog = ctk.CTkToplevel(self._window)
-            dialog.title("Error")
-            dialog.geometry("350x120")
-            dialog.resizable(False, False)
-            dialog.transient(self._window)
-            dialog.grab_set()
-            ctk.CTkLabel(dialog, text=f"Error: {exc}", font=ctk.CTkFont(size=12)).pack(pady=15)
-            ctk.CTkButton(dialog, text="Cerrar", command=dialog.destroy, width=100).pack(pady=5)
+        changes = model.restart_required_changes(self._running_config, new_config)
+        if changes:
+            self._show_restart_prompt(changes)
+        else:
+            self._flash_saved()
 
     def _on_cancel(self) -> None:
         """Cierra la ventana sin guardar."""
@@ -794,7 +899,7 @@ class SettingsGUI:
             self._window.destroy()
 
     def _on_tab_change(self) -> None:
-        if self._tabview.get() != "Audio":
+        if self._tabview.get() != _TAB_AUDIO:
             self._stop_mic_test()
 
     def _on_download_progress(self, n: int, total: int, pct: float) -> None:
@@ -802,15 +907,14 @@ class SettingsGUI:
             self._window.after(0, lambda: self._update_progress_ui(n, total, pct))
 
     def _update_progress_ui(self, n: int, total: int, pct: float) -> None:
-        if self._tabview.get() == "Modelo":
+        if self._tabview.get() == _TAB_MODEL:
             self._download_progress_lbl.pack(fill="x", padx=theme.SPACE_LG)
             self._download_progress_bar.pack(
                 fill="x", padx=theme.SPACE_LG, pady=(theme.SPACE_SM, 0)
             )
             self._download_progress_bar.set(pct / 100.0)
-            megas = total / (1024 * 1024) if total else 0
             self._download_progress_lbl.configure(
-                text=f"Descargando el modelo… {pct:.0f}% de {megas:.0f} MB"
+                text=f"Descargando… {format_progress(n, total)} ({pct:.0f}%)"
             )
             if pct >= 100.0:
                 self._window.after(2000, self._hide_download_progress)
@@ -828,7 +932,7 @@ class SettingsGUI:
 
     def _start_mic_test(self) -> None:
         self._stop_mic_test_event.clear()
-        self._mic_test_btn.configure(text="Detener Prueba")
+        self._mic_test_btn.configure(text="Detener prueba")
         self._mic_test_thread = threading.Thread(target=self._run_mic_test, daemon=True)
         self._mic_test_thread.start()
 
@@ -855,7 +959,7 @@ class SettingsGUI:
             # Resolve selected mic
             selected_mic = self._device_audio_combo.get()
             device_id = None
-            if selected_mic != "Predeterminado del sistema":
+            if selected_mic != _DEFAULT_MIC:
                 try:
                     devices = sd.query_devices()
                     for idx, dev in enumerate(devices):
