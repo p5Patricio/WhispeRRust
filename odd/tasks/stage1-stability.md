@@ -26,8 +26,10 @@ no icon work (Stage 3), no refactors beyond what each fix needs.
   checks + one regression test per fix.
 - Conventional Commits, no AI attribution. One work-unit commit per task.
 - Do not touch `.atl/skill-registry.md` (tool-regenerated, unrelated).
-- Delivery: forecast ~600 authored lines -> two slices (A: T1-T3, B: T4-T7).
-  Strategy `ask-on-risk`; chain strategy to be asked before slice B commits.
+- Delivery: user chose "finish everything, then release once" (2026-10-02) ->
+  `feature-branch-chain` semantics: `fix/stage1-stability` is the integration branch; all
+  slices accumulate here; one release from it. Slices: A (T1-T3), B (T4-T7), C (T8-T13),
+  D (T14-T15). Each slice is a native review candidate.
 
 ## Tasks
 
@@ -43,15 +45,51 @@ no icon work (Stage 3), no refactors beyond what each fix needs.
   was non-empty text; write history before injecting; log transcription length, not text.
 
 ### Slice B — runtime resilience
-- [ ] T4 Keep the keyboard hook fast: run `on_unload` off the hook thread; latch the
+- [x] T4 Keep the keyboard hook fast: run `on_unload` off the hook thread; latch the
   "no model" error beep so key auto-repeat does not spawn a beep per keydown.
-- [ ] T5 Microphone recovery: reopen the input stream when it stops (unplug, device switch,
+- [x] T5 Microphone recovery: reopen the input stream when it stops (unplug, device switch,
   sleep/resume); the audio callback only sets flags, no Tk/overlay calls.
-- [ ] T6 Engine hang recovery: on inference `Timeout`, restart the server once; use a
+- [x] T6 Engine hang recovery: on inference `Timeout`, restart the server once; use a
   timeout proportional to audio duration; a user-initiated stop/quit must not be undone by
   `ensure_alive` (no orphan servers).
-- [ ] T7 Download progress & cleanup: compute progress from `written/total` (tqdm is
+- [x] T7 Download progress & cleanup: compute progress from `written/total` (tqdm is
   disabled in the windowed build); delete `*.part` on failed downloads.
+
+### Stage 2 — UX, copy and cleanup (scope extended by user on 2026-10-02:
+"finish everything pending, then cut the new version")
+- [ ] T8 Visible error states: use `tray_error` on load/download failure; persistent,
+  actionable message with "Reintentar" on model/engine download or load failure; clear
+  "model not loaded" feedback (overlay text) instead of only a beep.
+- [ ] T9 Download transparency: tell the user the download size and that internet is
+  needed (onboarding hardware step + splash); splash shows MB progress; cap the automatic
+  model at `small` when there is no NVIDIA GPU.
+- [ ] T10 Settings: plain-language labels (audit table); hide sample rate / queue size;
+  validate numeric fields; restart prompt only when a restart-requiring setting changed,
+  with "Reiniciar ahora"; confirm before clearing history.
+- [ ] T11 Onboarding: mic test verdict based on measured level; note that the app lives in
+  the tray (Windows 11 overflow "^"); reject PTT/toggle equal to the cancel key; tutorial
+  names the actual keys.
+- [ ] T12 Updater: Spanish dialog with "Más tarde"; download off the UI thread; require the
+  `.sha256` asset and compare case-insensitively; safe `/DIR=` argument.
+- [ ] T13 Cleanup of Python-era leftovers: delete obsolete `tools/` scripts that import
+  `faster_whisper`/`torch`, drop torch from `install.py` and the spec excludes, fix the
+  "faster-whisper" docstring; frozen `remove_autostart` also removes a stale Startup `.vbs`.
+
+### Stage 3 — visual modernization
+- [ ] T14 Icons: SVG master + regenerated assets: monochrome mic glyph, shape-based states
+  (outline idle / arc loading / solid ready / "!" badge error), light and dark taskbar
+  variants, PNGs 16-48; `app.ico` with 16,20,24,32,40,48,64,256; ICNS; `SetupIconFile` and
+  `UninstallDisplayIcon` in `installer/whisperkey.iss`.
+- [ ] T15 Theme & contrast: tray picks the variant from `SystemUsesLightTheme`; raise
+  `TEXT_FAINT` and border contrast in `theme.py`.
+
+### Release (only after all of the above; publishing needs explicit user confirmation)
+- [ ] T16 Bump version, CHANGELOG, build exe + installer, GitHub release with `.sha256`.
+
+## Copy voice decision
+New and rewritten Spanish UI strings use neutral Spanish ("tú": "Conecta", "Revisa"), as the
+T1 strings already do, instead of the existing voseo. Changed strings are normalized as they
+are touched. Reversible if the user prefers voseo.
 
 ## Acceptance criteria
 - Each task has at least one regression test that fails on base and passes after the fix.
@@ -76,5 +114,23 @@ no icon work (Stage 3), no refactors beyond what each fix needs.
 - Slice A: parent re-run 437 passed, 3 skipped. 519 authored lines (test-heavy).
 - RDD assess (base d84f034, committed-only): risk high (process_boundary in config.py) -> review due.
 
+- Review consent: GRANTED by user. Lineage `review-4b6c6154bd5c65f4`, revision
+  `sha256:59864330…`, target `sha256:002cc07a…`, candidate tree `b749ad4`, base `d84f034`.
+  4-lens capture BLOCKED: reviewer transport (`claude` CLI) returned 401 "OAuth access token
+  has been revoked" for all 4 lenses. Bound STATUS re-offers the same 4 slots (no state lost).
+
+- T4 `0cf3b32` hotkeys: on_unload on a daemon thread; per-press latch for no-model beep. 5 tests (5 RED).
+- T5 `9866641` audio: `ManagedInputStream` holder + supervisor reopens with backoff (inactive or
+  4 s without callbacks); callback only flags. Audit claim "overlay.hide not thread-safe" was
+  false (it uses root.after); work moved out of the callback anyway. 7 tests.
+- T6 `76c08d4` engine: restart once on Timeout; timeout clamp(5x wav duration, 30, 600);
+  `_stopped_by_user` + `EngineStoppedError`; loopback Session trust_env=False. 14 tests (13 RED).
+- T7 `c6040e0` download: progress counted from bytes, throttled 0.1 s; `.part` removed on
+  any failure. 5 tests (4 RED).
+- Slice B: parent re-run 467 passed, 3 skipped; 1040 authored lines (test-heavy).
+- 2026-10-02: review captures retried for slice A lineage -> same 401 (claude CLI not
+  re-authenticated). Review of A+B deferred until auth is restored (do not open a second
+  lineage while `review-4b6c6154bd5c65f4` is open).
+
 ## Next step
-Native review of slice A, then ask chain strategy, then slice B writer.
+Slice C writers (C1: T8, T9, T12; C2: T10, T11, T13). Review when the claude CLI is re-authenticated.
