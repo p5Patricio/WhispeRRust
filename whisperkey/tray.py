@@ -25,6 +25,31 @@ def _assets_dir() -> pathlib.Path:
     return pathlib.Path(__file__).parent.parent / "assets" / "icons"
 
 
+# Pixel sizes shipped in assets/icons (tools/generate_icons.py is the source of truth).
+TRAY_ICON_SIZES = (16, 20, 24, 32, 48)
+_DEFAULT_ICON_SIZE = 32
+_DEFAULT_THEME = "dark"  # white glyph, for dark taskbars
+
+
+def tray_icon_filename(status: str, theme: str, size: int) -> str:
+    """File name of a tray icon, e.g. ``tray_ready_dark_24.png``."""
+    return f"tray_{status}_{theme}_{size}.png"
+
+
+_FALLBACK_COLORS = {
+    "idle": "gray",
+    "loading": "yellow",
+    "ready": "green",
+    "error": "red",
+}
+
+
+def _icon_for(status: str) -> Image.Image:
+    """Tray image for *status* (dark-taskbar variant at the default size)."""
+    name = tray_icon_filename(status, _DEFAULT_THEME, _DEFAULT_ICON_SIZE)
+    return _load_icon(name, _FALLBACK_COLORS.get(status, "gray"))
+
+
 def _load_icon(name: str, fallback_color: str) -> Image.Image:
     """Carga un ícono desde *assets/icons/* o genera un cuadrado de fallback."""
     path = _assets_dir() / name
@@ -51,17 +76,17 @@ def _update_tray_icon(icon, state: AppState, config: dict | None = None) -> None
     ptt_key = config["hotkeys"]["ptt"] if config else "PTT"
     status = tray_status(state)
     if status == "loading":
-        icon.icon = _load_icon("tray_loading.png", "yellow")
+        icon.icon = _icon_for("loading")
         icon.title = "WhisperKey \u2014 Cargando modelo..."
     elif status == "ready":
-        icon.icon = _load_icon("tray_ready.png", "green")
+        icon.icon = _icon_for("ready")
         icon.title = f"WhisperKey \u2014 Listo | PTT: {ptt_key}"
     elif status == "error":
-        icon.icon = _load_icon("tray_error.png", "red")
+        icon.icon = _icon_for("error")
         failure = state.get_load_error()
         icon.title = f"WhisperKey \u2014 {failure.tray}. Clic derecho: Reintentar carga"
     else:
-        icon.icon = _load_icon("tray_idle.png", "gray")
+        icon.icon = _icon_for("idle")
         icon.title = "WhisperKey \u2014 Sin modelo (clic derecho para cargar)"
 
 
@@ -79,7 +104,7 @@ def start_tray(
 
     icon = pystray.Icon(
         "WhisperKey",
-        _load_icon("tray_idle.png", "gray"),
+        _icon_for("idle"),
         "WhisperKey \u2014 Sin modelo (clic derecho para cargar)",
     )
 

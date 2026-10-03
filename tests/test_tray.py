@@ -244,13 +244,13 @@ class TestErrorState:
 
         tray._update_tray_icon(icon, state, {"hotkeys": {"ptt": "f9"}})
 
-        assert loaded == ["tray_error.png"]
+        assert loaded == [tray.tray_icon_filename("error", "dark", 32)]
         assert "Sin conexión" in icon.title
         assert "Reintentar carga" in icon.title
         assert len(icon.title) <= 128
 
     def test_error_icon_asset_exists(self) -> None:
-        assert (tray._assets_dir() / "tray_error.png").exists()
+        assert (tray._assets_dir() / tray.tray_icon_filename("error", "dark", 32)).exists()
 
     def test_menu_offers_retry_after_a_failure(self, mock_pystray: tuple, mock_image: None) -> None:
         icons, _ = mock_pystray

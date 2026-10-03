@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 25 25" width="256" height="256">
+  <defs><linearGradient id="brand" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#00bef5"/><stop offset="1" stop-color="#085cec"/></linearGradient></defs>
+  <rect width="25" height="25" rx="5.5" fill="url(#brand)"/>
+  <g transform="translate(4.5 4.5)"><rect x="5.75" y="1.75" width="4.5" height="7" rx="2.25" fill="#ffffff" stroke="#ffffff" stroke-width="1.9"/><path d="M3 7.5 A5 5 0 0 0 13 7.5 M8 12.5 V14.25 M5.25 14.25 H10.75" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/></g>
+</svg>

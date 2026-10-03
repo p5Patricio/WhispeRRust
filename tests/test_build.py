@@ -96,11 +96,12 @@ class TestAssets:
         """Verify tray icons exist."""
         assert ICONS_DIR.exists(), "assets/icons/ directory not found"
 
+        # Every state x taskbar theme x size (see tools/generate_icons.py).
         required_icons = [
-            "tray_idle.png",
-            "tray_ready.png",
-            "tray_loading.png",
-            "tray_error.png",
+            f"tray_{state}_{theme}_{size}.png"
+            for state in ("idle", "loading", "ready", "error")
+            for theme in ("dark", "light")
+            for size in (16, 20, 24, 32, 48)
         ]
 
         for icon in required_icons:
@@ -113,6 +114,25 @@ class TestAssets:
         app_ico = ICONS_DIR / "app.ico"
         assert app_ico.exists(), "app.ico not found in assets/icons/"
         assert app_ico.stat().st_size > 0
+
+
+class TestInstallerIcons:
+    """The installer and uninstaller must carry the app icon."""
+
+    ISS = PROJECT_ROOT / "installer" / "whisperkey.iss"
+
+    def test_setup_icon_points_at_an_existing_file(self) -> None:
+        content = self.ISS.read_text(encoding="utf-8")
+        line = next(
+            (l for l in content.splitlines() if l.startswith("SetupIconFile=")), None
+        )
+        assert line is not None, "SetupIconFile missing in whisperkey.iss"
+        relative = line.split("=", 1)[1].strip()
+        assert (self.ISS.parent / relative).resolve().exists()
+
+    def test_uninstall_display_icon_is_set(self) -> None:
+        content = self.ISS.read_text(encoding="utf-8")
+        assert r"UninstallDisplayIcon={app}\{#MyAppExeName}" in content
 
 
 class TestE2EWhisperCpp:
