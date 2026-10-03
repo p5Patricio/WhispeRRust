@@ -28,7 +28,50 @@ def _assets_dir() -> pathlib.Path:
 # Pixel sizes shipped in assets/icons (tools/generate_icons.py is the source of truth).
 TRAY_ICON_SIZES = (16, 20, 24, 32, 48)
 _DEFAULT_ICON_SIZE = 32
-_DEFAULT_THEME = "dark"  # white glyph, for dark taskbars
+_SM_CXSMICON = 49
+_PERSONALIZE_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+
+
+def taskbar_theme() -> str:
+    """Return "light" when the Windows taskbar is light, otherwise "dark".
+
+    Reads ``SystemUsesLightTheme`` (DWORD, 1 = light taskbar). Any failure, a
+    missing value or a non-Windows platform yields "dark": the white-glyph
+    variant is the safe default because most taskbars and panels are dark.
+    """
+    if sys.platform != "win32":
+        return "dark"
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _PERSONALIZE_KEY) as key:
+            value, _kind = winreg.QueryValueEx(key, "SystemUsesLightTheme")
+        return "light" if int(value) == 1 else "dark"
+    except Exception:
+        return "dark"
+
+
+def tray_icon_size() -> int:
+    """Best-matching shipped icon size for the system's small-icon metric.
+
+    On Windows this is the smallest shipped size >= ``SM_CXSMICON`` (16 at
+    100% scaling, 20 at 125%, 24 at 150%, 32 at 200%...) so pystray gets an
+    image it does not have to resample. Elsewhere, or on error, 32 px.
+    """
+    if sys.platform != "win32":
+        return _DEFAULT_ICON_SIZE
+    try:
+        import ctypes
+
+        metric = int(ctypes.windll.user32.GetSystemMetrics(_SM_CXSMICON))
+    except Exception:
+        return _DEFAULT_ICON_SIZE
+    if metric <= 0:
+        return _DEFAULT_ICON_SIZE
+    for size in TRAY_ICON_SIZES:
+        if size >= metric:
+            return size
+    return TRAY_ICON_SIZES[-1]
 
 
 def tray_icon_filename(status: str, theme: str, size: int) -> str:
@@ -45,8 +88,8 @@ _FALLBACK_COLORS = {
 
 
 def _icon_for(status: str) -> Image.Image:
-    """Tray image for *status* (dark-taskbar variant at the default size)."""
-    name = tray_icon_filename(status, _DEFAULT_THEME, _DEFAULT_ICON_SIZE)
+    """Tray image for *status*, matching the current taskbar theme and size."""
+    name = tray_icon_filename(status, taskbar_theme(), tray_icon_size())
     return _load_icon(name, _FALLBACK_COLORS.get(status, "gray"))
 
 
@@ -173,16 +216,18 @@ def start_tray(
 
     def _poll_state() -> None:
         """Actualiza el ícono y el menú de bandeja cuando cambia el estado del modelo."""
-        last_status: str | None = None
+        last_seen: tuple[str, str] | None = None
         while not state.shutdown_event.is_set():
-            current = tray_status(state)
-            if current != last_status:
+            # Theme is part of the key so a taskbar light/dark switch is picked
+            # up without a restart (one registry read per tick, no extra thread).
+            current = (tray_status(state), taskbar_theme())
+            if current != last_seen:
                 try:
                     _update_tray_icon(icon, state, config)
                     icon.menu = _build_menu()
                 except Exception:
                     pass
-                last_status = current
+                last_seen = current
             # Esperar el evento en lugar de dormir: así el hilo termina apenas
             # se pide el cierre, en vez de seguir girando hasta medio segundo.
             if state.shutdown_event.wait(0.5):

@@ -75,3 +75,42 @@ class TestAplicacion:
 
         monkeypatch.setattr(builtins, "__import__", sin_ctk)
         assert theme.apply() is False
+
+
+def _luminance(hex_color: str) -> float:
+    """Relative luminance per WCAG 2.x."""
+    channels = [int(hex_color[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+    lin = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def contrast(fg: str, bg: str) -> float:
+    lighter, darker = sorted((_luminance(fg), _luminance(bg)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+class TestContraste:
+    """WCAG 1.4.3 (texto >= 4.5:1) y 1.4.11 (componentes de interfaz >= 3:1)."""
+
+    @pytest.mark.parametrize("fondo", ["BG_BASE", "BG_SURFACE", "BG_ELEVATED", "BG_HOVER"])
+    def test_texto_tenue_se_lee_sobre_cada_fondo(self, fondo: str) -> None:
+        assert contrast(theme.TEXT_FAINT, getattr(theme, fondo)) >= 4.5
+
+    @pytest.mark.parametrize("borde", ["BORDER", "BORDER_STRONG"])
+    def test_bordes_se_distinguen_del_fondo_base(self, borde: str) -> None:
+        assert contrast(getattr(theme, borde), theme.BG_BASE) >= 3.0
+
+    def test_el_borde_fuerte_pesa_mas_que_el_borde(self) -> None:
+        assert contrast(theme.BORDER_STRONG, theme.BG_BASE) >= contrast(
+            theme.BORDER, theme.BG_BASE
+        )
+
+    def test_la_pista_del_switch_apagado_se_distingue_del_fondo(self) -> None:
+        pista = theme.build_theme()["CTkSwitch"]["fg_color"][0]
+        assert contrast(pista, theme.BG_BASE) >= 3.0
+        assert contrast(pista, theme.BG_SURFACE) >= 3.0
+
+    def test_el_texto_tenue_sigue_por_debajo_del_atenuado(self) -> None:
+        assert contrast(theme.TEXT_FAINT, theme.BG_BASE) < contrast(
+            theme.TEXT_MUTED, theme.BG_BASE
+        )
