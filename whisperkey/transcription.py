@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import wave
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -78,8 +79,18 @@ _NONSPEECH = re.compile(
 _BRACKET_TOKEN = re.compile(r"^[\[(][A-Z][A-Z0-9_ ]*[\])]$")
 
 
+# Callbacks drive a Tk widget; a notification per 8 KiB chunk of a 670 MB
+# download would flood its event queue, so they are rate limited.
+_PROGRESS_MIN_INTERVAL_S = 0.1
+
+
 class CustomProgressBar(tqdm):
-    """tqdm subclass that fans progress out to registered callbacks (settings UI)."""
+    """tqdm subclass that fans progress out to registered callbacks (splash, settings).
+
+    The windowed build has no console, so tqdm is created disabled and never
+    advances its own counter. Progress therefore comes from the bytes passed to
+    ``update`` here, not from tqdm's state.
+    """
 
     _callbacks: list[Callable[[int, int, float], None]] = []
 
@@ -96,22 +107,30 @@ class CustomProgressBar(tqdm):
             cls._callbacks.remove(cb)
 
     def __init__(self, *args, **kwargs) -> None:
+        self._done = 0
+        self._last_notify = 0.0
         super().__init__(*args, **kwargs)
-        self._notify()
+        self._notify(force=True)
 
     def update(self, n: int = 1) -> bool | None:
         ret = super().update(n)
+        self._done += n
         self._notify()
         return ret
 
     def close(self) -> None:
         super().close()
-        self._notify()
+        self._notify(force=True)
 
-    def _notify(self) -> None:
+    def _notify(self, force: bool = False) -> None:
         total = self.total if self.total else 0
-        n = self.n if self.n else 0
-        pct = (n / total * 100) if total > 0 else 0
+        n = self._done
+        now = time.monotonic()
+        finished = total > 0 and n >= total
+        if not (force or finished) and (now - self._last_notify) < _PROGRESS_MIN_INTERVAL_S:
+            return
+        self._last_notify = now
+        pct = min(100.0, n / total * 100) if total > 0 else 0
         for cb in list(self._callbacks):
             try:
                 cb(n, total, pct)
@@ -160,24 +179,32 @@ def _download_once(url: str, dest: pathlib.Path, desc: str) -> None:
     tmp = dest.with_suffix(dest.suffix + ".part")
     disable_tqdm = not (sys.stdout and sys.stderr)
     written = 0
-    with open(tmp, "wb") as f:
-        if total is None:
-            f.write(resp.content)
-        else:
-            with CustomProgressBar(
-                total=total, unit="B", unit_scale=True, desc=desc, disable=disable_tqdm
-            ) as pbar:
-                for chunk in resp.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-                        written += len(chunk)
-                        pbar.update(len(chunk))
+    try:
+        with open(tmp, "wb") as f:
+            if total is None:
+                f.write(resp.content)
+            else:
+                with CustomProgressBar(
+                    total=total, unit="B", unit_scale=True, desc=desc, disable=disable_tqdm
+                ) as pbar:
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+                            written += len(chunk)
+                            pbar.update(len(chunk))
 
-    if total is not None and written != total:
-        tmp.unlink(missing_ok=True)
-        raise IOError(f"descarga incompleta: {written} de {total} bytes")
+        if total is not None and written != total:
+            raise IOError(f"descarga incompleta: {written} de {total} bytes")
 
-    tmp.replace(dest)
+        tmp.replace(dest)
+    except BaseException:
+        # A partial file can be hundreds of MB (the CUDA engine is ~670 MB) and
+        # nothing else would ever remove it.
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("No se pudo eliminar el archivo parcial %s: %s", tmp, exc)
+        raise
 
 
 def _safe_extract(zf: zipfile.ZipFile, dest_dir: pathlib.Path) -> None:

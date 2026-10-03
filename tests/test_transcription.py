@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import pathlib
+import sys
 import threading
 import time
 import zipfile
@@ -493,3 +494,109 @@ class TestWorkerMaxDuration:
         state.put_sentinel()
         t.join(timeout=2.0)
 
+
+class TestDownloadProgressAndCleanup:
+    """The windowed build has no console, so tqdm is disabled and its counter
+    never moves: the splash showed 0% for the whole of a 500 MB+ download. A
+    failed attempt also left its multi-hundred-MB .part file behind."""
+
+    URL = "https://example.invalid/ggml-small.bin"
+
+    @staticmethod
+    def _resp(payload: bytes, *, declared: int | None = None, fail_after: int | None = None):
+        class FakeResp:
+            headers = {"content-length": str(len(payload) if declared is None else declared)}
+
+            def raise_for_status(self) -> None:
+                pass
+
+            def iter_content(self, chunk_size: int = 8192):
+                sent = 0
+                for i in range(0, len(payload), chunk_size):
+                    if fail_after is not None and sent >= fail_after:
+                        raise ConnectionError("connection reset")
+                    yield payload[i : i + chunk_size]
+                    sent += chunk_size
+
+        return FakeResp()
+
+    @pytest.fixture
+    def no_console(self, monkeypatch: pytest.MonkeyPatch):
+        """Windowed build: sys.stdout / sys.stderr are None."""
+        monkeypatch.setattr(sys, "stdout", None)
+        monkeypatch.setattr(sys, "stderr", None)
+
+    @pytest.fixture
+    def progress(self):
+        seen: list[tuple[int, int, float]] = []
+
+        def cb(n: int, total: int, pct: float) -> None:
+            seen.append((n, total, pct))
+
+        transcription.CustomProgressBar.register(cb)
+        yield seen
+        transcription.CustomProgressBar.unregister(cb)
+
+    def test_progress_advances_without_a_console(
+        self, tmp_path, monkeypatch, no_console, progress
+    ) -> None:
+        monkeypatch.setattr(transcription, "_PROGRESS_MIN_INTERVAL_S", 0.0)
+        payload = b"x" * 100_000
+        monkeypatch.setattr("requests.get", lambda *a, **k: self._resp(payload))
+        dest = tmp_path / "ggml-small.bin"
+
+        transcription._download_once(self.URL, dest, "ggml-small.bin")
+
+        pcts = [pct for _, _, pct in progress]
+        assert dest.read_bytes() == payload
+        assert pcts == sorted(pcts)  # never goes backwards
+        assert pcts[-1] == 100.0
+        assert any(0 < pct < 100 for pct in pcts)  # real intermediate values
+        assert progress[-1][0] == len(payload)
+        assert progress[-1][1] == len(payload)
+
+    def test_progress_updates_are_rate_limited(
+        self, tmp_path, monkeypatch, no_console, progress
+    ) -> None:
+        payload = b"x" * 400_000  # ~49 chunks of 8 KiB, delivered instantly
+        monkeypatch.setattr("requests.get", lambda *a, **k: self._resp(payload))
+
+        transcription._download_once(self.URL, tmp_path / "m.bin", "m.bin")
+
+        assert len(progress) < 10
+        assert progress[-1][2] == 100.0
+
+    def test_failed_stream_leaves_no_part_file(self, tmp_path, monkeypatch, no_console) -> None:
+        payload = b"x" * 100_000
+        monkeypatch.setattr(
+            "requests.get", lambda *a, **k: self._resp(payload, fail_after=32_768)
+        )
+        dest = tmp_path / "ggml-small.bin"
+
+        with pytest.raises(ConnectionError):
+            transcription._download_once(self.URL, dest, "ggml-small.bin")
+
+        assert list(tmp_path.glob("*.part")) == []
+        assert not dest.exists()
+
+    def test_size_mismatch_leaves_no_part_file(self, tmp_path, monkeypatch, no_console) -> None:
+        payload = b"x" * 10_000
+        monkeypatch.setattr(
+            "requests.get", lambda *a, **k: self._resp(payload, declared=20_000)
+        )
+
+        with pytest.raises(IOError):
+            transcription._download_once(self.URL, tmp_path / "m.bin", "m.bin")
+
+        assert list(tmp_path.glob("*.part")) == []
+
+    def test_exhausted_retries_leave_no_part_file(self, tmp_path, monkeypatch, no_console) -> None:
+        payload = b"x" * 100_000
+        monkeypatch.setattr(
+            "requests.get", lambda *a, **k: self._resp(payload, fail_after=16_384)
+        )
+
+        with pytest.raises(RuntimeError):
+            transcription._download_file(self.URL, tmp_path / "m.bin", "m.bin")
+
+        assert list(tmp_path.glob("*.part")) == []
