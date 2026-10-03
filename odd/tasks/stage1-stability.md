@@ -57,30 +57,30 @@ no icon work (Stage 3), no refactors beyond what each fix needs.
 
 ### Stage 2 — UX, copy and cleanup (scope extended by user on 2026-10-02:
 "finish everything pending, then cut the new version")
-- [ ] T8 Visible error states: use `tray_error` on load/download failure; persistent,
+- [x] T8 Visible error states: use `tray_error` on load/download failure; persistent,
   actionable message with "Reintentar" on model/engine download or load failure; clear
   "model not loaded" feedback (overlay text) instead of only a beep.
-- [ ] T9 Download transparency: tell the user the download size and that internet is
+- [x] T9 Download transparency: tell the user the download size and that internet is
   needed (onboarding hardware step + splash); splash shows MB progress; cap the automatic
   model at `small` when there is no NVIDIA GPU.
-- [ ] T10 Settings: plain-language labels (audit table); hide sample rate / queue size;
+- [x] T10 Settings: plain-language labels (audit table); hide sample rate / queue size;
   validate numeric fields; restart prompt only when a restart-requiring setting changed,
   with "Reiniciar ahora"; confirm before clearing history.
-- [ ] T11 Onboarding: mic test verdict based on measured level; note that the app lives in
+- [x] T11 Onboarding: mic test verdict based on measured level; note that the app lives in
   the tray (Windows 11 overflow "^"); reject PTT/toggle equal to the cancel key; tutorial
   names the actual keys.
-- [ ] T12 Updater: Spanish dialog with "Más tarde"; download off the UI thread; require the
+- [x] T12 Updater: Spanish dialog with "Más tarde"; download off the UI thread; require the
   `.sha256` asset and compare case-insensitively; safe `/DIR=` argument.
-- [ ] T13 Cleanup of Python-era leftovers: delete obsolete `tools/` scripts that import
+- [x] T13 Cleanup of Python-era leftovers: delete obsolete `tools/` scripts that import
   `faster_whisper`/`torch`, drop torch from `install.py` and the spec excludes, fix the
   "faster-whisper" docstring; frozen `remove_autostart` also removes a stale Startup `.vbs`.
 
 ### Stage 3 — visual modernization
-- [ ] T14 Icons: SVG master + regenerated assets: monochrome mic glyph, shape-based states
+- [x] T14 Icons: SVG master + regenerated assets: monochrome mic glyph, shape-based states
   (outline idle / arc loading / solid ready / "!" badge error), light and dark taskbar
   variants, PNGs 16-48; `app.ico` with 16,20,24,32,40,48,64,256; ICNS; `SetupIconFile` and
   `UninstallDisplayIcon` in `installer/whisperkey.iss`.
-- [ ] T15 Theme & contrast: tray picks the variant from `SystemUsesLightTheme`; raise
+- [x] T15 Theme & contrast: tray picks the variant from `SystemUsesLightTheme`; raise
   `TEXT_FAINT` and border contrast in `theme.py`.
 
 ### Release (only after all of the above; publishing needs explicit user confirmation)
@@ -132,5 +132,20 @@ are touched. Reversible if the user prefers voseo.
   re-authenticated). Review of A+B deferred until auth is restored (do not open a second
   lineage while `review-4b6c6154bd5c65f4` is open).
 
+- C1: T8 `52db2ae` (tray error state, retry dialog, plain error copy), T9 `f7c44d2`
+  (downloads.py sizes, wizard/splash size notice, CPU capped at small), T12 `d020b33`
+  (Spanish updater, "Más tarde", worker-thread download, sha256 required). Suite 609/2.
+- C2: T10 `387fbb8` (plain labels, validation, restart diff + "Reiniciar ahora" relaunch with
+  WHISPERKEY_RESTARTING mutex retry), T11 `1638a21` (mic verdict, hotkey conflicts, tray note;
+  also fixed first_run never cleared after a normal wizard run), T13 `924a27e` (tools/ scripts
+  deleted, torch/GPU steps out of install.py, stale .vbs removed). Kept torch excludes in
+  build.py/spec (guarded by test_build.py). Suite 698/3. Settings layout not visually verified.
+- D: T14 `91913d7` (16-unit mic glyph, tray_<state>_<dark|light>_<size>.png, ICO 8 sizes,
+  ICNS retina, SetupIconFile), T15 `f054d78` (SystemUsesLightTheme, SM_CXSMICON size,
+  TEXT_FAINT #8091AA, borders >=3:1). Parent inspected renders. Suite 742/3.
+- T16 prep: version 1.5.0 + CHANGELOG committed. Build/publish pending user confirmation.
+
 ## Next step
-Slice C writers (C1: T8, T9, T12; C2: T10, T11, T13). Review when the claude CLI is re-authenticated.
+Local build of v1.5.0 (PyInstaller + ISCC) and manual smoke test; then, with explicit user confirmation:
+merge to main, tag v1.5.0, GitHub release with installer + .sha256. Native review still blocked
+on claude CLI 401 (lineage review-4b6c6154bd5c65f4 covers slice A only).
