@@ -313,6 +313,10 @@ def detect_optimal_model(config: dict) -> str:
         6-10 GB -> small
         10-16 GB-> medium
         > 16 GB -> large-v3
+
+    Without an NVIDIA GPU (CPU/MPS) the cap is "small" regardless of RAM:
+    medium and large-v3 are 1.5-3 GB downloads and take tens of seconds per
+    dictation on a CPU, which is worse than a smaller model.
     """
     from whisperkey.platform import get_platform
     import subprocess
@@ -354,7 +358,7 @@ def detect_optimal_model(config: dict) -> str:
         return "tiny"
     elif total_gb < 6:
         return "base"
-    elif total_gb < 10:
+    elif total_gb < 10 or device != "cuda":
         return "small"
     elif total_gb < 16:
         return "medium"

@@ -193,4 +193,4 @@ class TestSplashScreen:
         monkeypatch.setattr("os.path.exists", lambda p: False)
         s = splash.SplashScreen()
         s._update_progress_ui(100, 200, 50.0)
-        assert any("50.0%" in str(call) for call in s._label.config_calls)
+        assert any("Descargando modelo de voz" in str(call) and "50%" in str(call) for call in s._label.config_calls)

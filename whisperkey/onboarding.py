@@ -6,6 +6,7 @@ import logging
 import queue
 import threading
 import tkinter as tk
+from dataclasses import dataclass
 from pathlib import Path
 from PIL import Image
 
@@ -20,6 +21,7 @@ from pynput import keyboard as kb
 
 from whisperkey import theme
 from whisperkey import config as config_module
+from whisperkey.downloads import download_summary
 from whisperkey.platform import get_platform
 from whisperkey.sounds import play_ready
 
@@ -35,6 +37,53 @@ _STEP_TITLES = [
 ]
 
 
+@dataclass(frozen=True)
+class HardwareInfo:
+    """What the hardware step shows, gathered off the UI thread."""
+
+    has_nvidia_gpu: bool
+    ram_gb: float | None
+    model: str
+    model_present: bool
+    needs_gpu_engine: bool
+
+
+def detect_hardware() -> HardwareInfo:
+    """Probe GPU, RAM and the recommended model. SLOW: never call on the UI thread.
+
+    ``nvidia-smi`` is queried with a 5 s timeout, twice, so on a machine with a
+    stuck driver this would freeze the window for ~10 s.
+    """
+    platform = get_platform()
+    device, _ = platform.detect_gpu()
+
+    try:
+        import psutil
+
+        ram_gb: float | None = psutil.virtual_memory().total / (1024 ** 3)
+    except Exception:
+        ram_gb = None
+
+    model = config_module.detect_optimal_model({})
+    needs_gpu_engine = False
+    if device == "cuda":
+        try:
+            from whisperkey.engine import resolve_server_exe
+
+            needs_gpu_engine = resolve_server_exe(platform.get_cuda_bin_dir()) is None
+        except Exception as exc:
+            log.warning("No se pudo comprobar el motor GPU: %s", exc)
+            needs_gpu_engine = True
+
+    return HardwareInfo(
+        has_nvidia_gpu=device == "cuda",
+        ram_gb=ram_gb,
+        model=model,
+        model_present=config_module.is_model_downloaded(model),
+        needs_gpu_engine=needs_gpu_engine,
+    )
+
+
 class OnboardingWizard:
     """Wizard de 5 pasos para configurar WhisperKey en el primer uso.
 
@@ -48,6 +97,9 @@ class OnboardingWizard:
         self._captured_ptt_key: str = cfg.get("hotkeys", {}).get("ptt", "f9")
         self._recording_thread: threading.Thread | None = None
         self._stop_recording = threading.Event()
+        # Bumped on every visit to the hardware step so a slow probe that
+        # finishes after the user moved on cannot touch destroyed widgets.
+        self._hardware_visit = 0
 
         if ctk is None:
             log.warning("customtkinter no disponible; saltando onboarding")
@@ -243,28 +295,73 @@ class OnboardingWizard:
 
     def _build_step_hardware(self) -> None:
         assert ctk is not None
-        platform = get_platform()
-        device, compute = platform.detect_gpu()
+        self._hardware_visit += 1
+        visit = self._hardware_visit
 
-        try:
-            import psutil
-            total_ram = psutil.virtual_memory().total / (1024 ** 3)
-            ram_text = f"{total_ram:.1f} GB"
-        except Exception:
-            ram_text = "No detectado"
-
-        gpu_text = device.upper() if device != "cpu" else "CPU (sin GPU detectada)"
-        recommended = config_module.detect_optimal_model({})
-
-        ctk.CTkLabel(self._content, text="Detección de hardware", font=ctk.CTkFont(size=16, weight="bold")).pack(pady=10)
-        ctk.CTkLabel(self._content, text=f"GPU / Dispositivo: {gpu_text}", font=ctk.CTkFont(size=13)).pack(pady=5)
-        ctk.CTkLabel(self._content, text=f"RAM total: {ram_text}", font=ctk.CTkFont(size=13)).pack(pady=5)
-        ctk.CTkLabel(
+        ctk.CTkLabel(self._content, text="Tu equipo", font=ctk.CTkFont(size=16, weight="bold")).pack(pady=10)
+        self._hw_gpu = ctk.CTkLabel(self._content, text="Placa de video: detectando...", font=ctk.CTkFont(size=13))
+        self._hw_gpu.pack(pady=5)
+        self._hw_ram = ctk.CTkLabel(self._content, text="Memoria (RAM): detectando...", font=ctk.CTkFont(size=13))
+        self._hw_ram.pack(pady=5)
+        self._hw_model = ctk.CTkLabel(
             self._content,
-            text=f"Modelo recomendado: {recommended}",
+            text="Modelo de voz recomendado: detectando...",
             font=ctk.CTkFont(size=13, weight="bold"),
             text_color=theme.ACCENT_SOFT,
-        ).pack(pady=15)
+        )
+        self._hw_model.pack(pady=(15, 5))
+        self._hw_download = ctk.CTkLabel(
+            self._content, text="", font=ctk.CTkFont(size=13),
+            wraplength=480, justify="center",
+        )
+        self._hw_download.pack(pady=10, padx=theme.SPACE_LG)
+
+        threading.Thread(
+            target=self._probe_hardware, args=(visit,), daemon=True, name="onboarding-hw"
+        ).start()
+
+    def _probe_hardware(self, visit: int) -> None:
+        """Worker thread: probe, then hand the result to the Tk thread."""
+        try:
+            info = detect_hardware()
+        except Exception as exc:
+            log.warning("No se pudo detectar el hardware: %s", exc)
+            info = None
+        window = getattr(self, "_window", None)
+        if window is not None:
+            try:
+                window.after(0, lambda: self._apply_hardware(visit, info))
+            except Exception:
+                pass  # the window was closed while probing
+
+    def _apply_hardware(self, visit: int, info: HardwareInfo | None) -> None:
+        """Fill the hardware step. Tk thread only; ignores a stale probe."""
+        if visit != self._hardware_visit or self._current_step != 1:
+            return
+        try:
+            if info is None:
+                self._hw_gpu.configure(text="Placa de video: no se pudo detectar")
+                self._hw_ram.configure(text="Memoria (RAM): no se pudo detectar")
+                self._hw_model.configure(text="")
+                return
+            self._hw_gpu.configure(
+                text="Placa de video: NVIDIA" if info.has_nvidia_gpu
+                else "Placa de video: no NVIDIA (se usará el procesador)"
+            )
+            self._hw_ram.configure(
+                text=f"Memoria (RAM): {info.ram_gb:.1f} GB" if info.ram_gb is not None
+                else "Memoria (RAM): no detectada"
+            )
+            self._hw_model.configure(text=f"Modelo de voz recomendado: {info.model}")
+            self._hw_download.configure(
+                text=download_summary(
+                    info.model,
+                    model_present=info.model_present,
+                    needs_gpu_engine=info.needs_gpu_engine,
+                )
+            )
+        except tk.TclError:
+            pass  # the step was torn down meanwhile
 
     # ------------------------------------------------------------------
     # Step 3 — Mic Test

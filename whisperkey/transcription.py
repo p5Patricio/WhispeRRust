@@ -98,6 +98,10 @@ class CustomProgressBar(tqdm):
     """
 
     _callbacks: list[Callable[[int, int, float], None]] = []
+    # Description of the download in flight ("motor CPU", "ggml-small.bin"...).
+    # Callbacks only receive byte counts, so the splash reads this to tell an
+    # engine download from a model download.
+    current_desc: str = ""
 
     @classmethod
     def register(cls, cb: Callable[[int, int, float], None]) -> None:
@@ -114,6 +118,7 @@ class CustomProgressBar(tqdm):
     def __init__(self, *args, **kwargs) -> None:
         self._done = 0
         self._last_notify = 0.0
+        CustomProgressBar.current_desc = kwargs.get("desc") or ""
         super().__init__(*args, **kwargs)
         self._notify(force=True)
 
