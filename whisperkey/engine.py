@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,6 +42,12 @@ _NESTED_BIN_SUBDIRS = ("", "Release", "bin", "build/bin")
 _PARAM_TABLE_SENTINEL = b"response_format"
 
 # Form fields the /inference endpoint may accept, depending on build.
+# Inference timeout scales with the audio so a hung server is noticed in
+# seconds for a short dictation, while a long one still gets room to finish.
+_INFERENCE_TIMEOUT_FLOOR_S = 30.0
+_INFERENCE_TIMEOUT_FACTOR = 5.0
+_INFERENCE_TIMEOUT_CAP_S = 600.0
+
 _KNOWN_REQUEST_FIELDS = (
     "response_format",
     "temperature",
@@ -63,6 +70,30 @@ _KNOWN_REQUEST_FIELDS = (
     "vad_min_silence_duration_ms",
     "vad_speech_pad_ms",
 )
+
+
+class EngineStoppedError(RuntimeError):
+    """The server was stopped on purpose and must not be restarted."""
+
+
+def inference_timeout(duration_s: float | None) -> float:
+    """Seconds to wait for /inference, proportional to the audio length."""
+    if not duration_s or duration_s < 0:
+        return _INFERENCE_TIMEOUT_FLOOR_S
+    return min(
+        _INFERENCE_TIMEOUT_CAP_S,
+        max(_INFERENCE_TIMEOUT_FLOOR_S, _INFERENCE_TIMEOUT_FACTOR * duration_s),
+    )
+
+
+def _wav_duration_s(wav_path: Path) -> float | None:
+    """Length of a WAV file in seconds, or None if it cannot be read."""
+    try:
+        with wave.open(str(wav_path), "rb") as wav:
+            rate = wav.getframerate()
+            return wav.getnframes() / rate if rate else None
+    except Exception:
+        return None
 
 
 def _find_free_port() -> int:
@@ -274,6 +305,13 @@ class WhisperServer:
         self._job: object | None = None
         self._log_fh = None
         self._lock = threading.RLock()
+        # Set by stop(): the server was shut down on purpose (unload, quit), so
+        # nothing may bring it back. Crash recovery goes through _terminate().
+        self._stopped_by_user = False
+        # Loopback only: ignore HTTP(S)_PROXY, which would route 127.0.0.1
+        # traffic through a corporate proxy and break (or leak) dictation.
+        self._session = requests.Session()
+        self._session.trust_env = False
 
     @property
     def base_url(self) -> str:
@@ -288,6 +326,10 @@ class WhisperServer:
 
     def start(self, ready_timeout: float = 90.0) -> None:
         """Launch the server and block until it accepts HTTP connections."""
+        self._stopped_by_user = False
+        self._launch(ready_timeout)
+
+    def _launch(self, ready_timeout: float = 90.0) -> None:
         if self.is_alive():
             return
         if not self.exe_path.exists():
@@ -366,6 +408,9 @@ class WhisperServer:
         deadline = time.time() + timeout
         last_err: Exception | None = None
         while time.time() < deadline:
+            if self._stopped_by_user:
+                self._terminate()
+                raise EngineStoppedError("whisper-server detenido durante el arranque.")
             if not self.is_alive():
                 raise RuntimeError(
                     "whisper-server terminó al arrancar. Últimas líneas:\n"
@@ -374,19 +419,27 @@ class WhisperServer:
             try:
                 # Any HTTP response means the server is listening and the model
                 # has finished loading (it binds the port only after loading).
-                requests.get(self.base_url + "/", timeout=2)
+                self._session.get(self.base_url + "/", timeout=2)
                 log.info("whisper-server listo en %s", self.base_url)
                 return
             except Exception as exc:
                 last_err = exc
             time.sleep(0.3)
 
-        self.stop()
+        self._terminate()
         raise TimeoutError(
             f"whisper-server no respondió en {timeout}s ({last_err})"
         )
 
     def stop(self) -> None:
+        """Stop the server for good: a user unload or quit, never revived."""
+        # Flag first and without the lock, so a restart that is waiting for the
+        # server to come up notices it and gives up instead of resurrecting it.
+        self._stopped_by_user = True
+        with self._lock:
+            self._terminate()
+
+    def _terminate(self) -> None:
         proc = self._proc
         self._proc = None
         if proc is not None:
@@ -423,13 +476,29 @@ class WhisperServer:
     # ------------------------------------------------------------------
 
     def ensure_alive(self) -> None:
-        """Restart the server if the process died (crash, OOM, killed)."""
+        """Restart the server if the process died (crash, OOM, killed).
+
+        A server stopped on purpose stays stopped: reviving it would leave an
+        orphan process that nothing references and nobody will ever stop.
+        """
         with self._lock:
+            if self._stopped_by_user:
+                raise EngineStoppedError("El motor de transcripción está detenido.")
             if self.is_alive():
                 return
             log.warning("whisper-server no está corriendo. Reiniciando el motor...")
-            self.stop()
-            self.start()
+            self._terminate()
+            self._launch()
+            log.info("whisper-server reiniciado en %s", self.base_url)
+
+    def restart(self) -> None:
+        """Replace a server that is alive but no longer answering (hung)."""
+        with self._lock:
+            if self._stopped_by_user:
+                raise EngineStoppedError("El motor de transcripción está detenido.")
+            log.warning("whisper-server no responde. Reiniciando el motor...")
+            self._terminate()
+            self._launch()
             log.info("whisper-server reiniciado en %s", self.base_url)
 
     def _build_request_data(self, prompt: str, language: str | None) -> dict[str, str]:
@@ -471,13 +540,21 @@ class WhisperServer:
         """
         self.ensure_alive()
         data = self._build_request_data(prompt, language)
+        timeout = inference_timeout(_wav_duration_s(wav_path))
 
         try:
-            resp = self._post_inference(wav_path, data)
+            resp = self._post_inference(wav_path, data, timeout)
         except (requests.ConnectionError, requests.Timeout) as exc:
+            if self._stopped_by_user:
+                raise EngineStoppedError("El motor de transcripción está detenido.") from exc
             log.warning("Fallo al contactar whisper-server (%s). Reintentando...", exc)
-            self.ensure_alive()
-            resp = self._post_inference(wav_path, data)
+            if isinstance(exc, requests.Timeout):
+                # Alive but not answering: ensure_alive() would be a no-op and
+                # the retry would just wait out another long timeout.
+                self.restart()
+            else:
+                self.ensure_alive()
+            resp = self._post_inference(wav_path, data, timeout)
 
         resp.raise_for_status()
 
@@ -487,14 +564,14 @@ class WhisperServer:
             return resp.text.strip()
         return (payload.get("text") or "").strip()
 
-    def _post_inference(self, wav_path: Path, data: dict[str, str]):
+    def _post_inference(self, wav_path: Path, data: dict[str, str], timeout: float):
         with open(wav_path, "rb") as fh:
             files = {"file": ("audio.wav", fh, "audio/wav")}
-            return requests.post(
+            return self._session.post(
                 self.base_url + "/inference",
                 files=files,
                 data=data,
-                timeout=300,
+                timeout=timeout,
             )
 
 
