@@ -6,7 +6,8 @@ Paquete principal que contiene todos los módulos del sistema:
 - sounds: feedback auditivo via winsound
 - injection: inyección de texto via pyperclip + pynput
 - audio: captura de audio via sounddevice
-- transcription: transcripción via faster-whisper
+- engine: servidor residente whisper.cpp (whisper-server)
+- transcription: transcripción via el motor whisper.cpp
 - hotkeys: listener de teclado via pynput
 - tray: icono de bandeja via pystray
 - overlay: overlay visual de grabación

@@ -142,7 +142,12 @@ class WindowsPlatform(BasePlatform):
         log.info("Copiado a Inicio automático: %s", startup_dest)
 
     def remove_autostart(self) -> None:
-        """Deshabilitar inicio automático (registro si congelado, si no el .vbs)."""
+        """Deshabilitar inicio automático (registro si congelado, más el .vbs).
+
+        El lanzador .vbs de la carpeta Inicio se quita siempre: una instalación
+        de desarrollo anterior puede haberlo dejado, y arrancaría una segunda
+        copia de WhisperKey aunque el registro ya esté limpio.
+        """
         if self._is_frozen():
             import winreg
 
@@ -156,7 +161,6 @@ class WindowsPlatform(BasePlatform):
                 pass
             except Exception as exc:
                 log.warning("No se pudo eliminar el autostart del registro: %s", exc)
-            return
 
         startup_dest = self._get_startup_path()
         if startup_dest.exists():
