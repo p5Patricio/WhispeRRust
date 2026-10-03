@@ -121,6 +121,19 @@ def start_listener(
 
     logger.debug("PTT key: %s | Toggle key: %s | Load model key: %s", ptt_key, toggle_key, load_model_key)
 
+    # Keys whose current physical press was already acted on. Holding a key
+    # makes the OS repeat its keydown; without this latch every repeat would
+    # replay the error beep (one thread each) or re-trigger load/unload.
+    latched: set = set()
+
+    def _run_off_hook(target: Callable[[], None], name: str) -> None:
+        """Run *target* on a daemon thread so the hook callback returns at once.
+
+        Windows silently removes a low-level keyboard hook whose callback
+        stalls past LowLevelHooksTimeout, which kills every global hotkey.
+        """
+        threading.Thread(target=target, daemon=True, name=name).start()
+
     def on_press(key):
         global _toggle_lock
 
@@ -137,7 +150,9 @@ def start_listener(
 
         if state.get_model() is None:
             if key == toggle_key or key == ptt_key:
-                sounds.play_error()
+                if key not in latched:
+                    latched.add(key)
+                    sounds.play_error()
                 return
             # Allow load_model_key to work even when model is not loaded.
 
@@ -164,6 +179,9 @@ def start_listener(
 
         # — Load/unload model key —
         if load_model_key is not None and key == load_model_key:
+            if key in latched:
+                return
+            latched.add(key)
             if state.get_model() is None:
                 logger.info("Cargando modelo por hotkey...")
                 state.set_load_requested(True)
@@ -173,10 +191,14 @@ def start_listener(
                 logger.info("Descargando modelo por hotkey...")
                 state.set_unload_requested(True)
                 if on_unload is not None:
-                    on_unload()
+                    # stop() waits for the server process; never do that here.
+                    _run_off_hook(on_unload, "whisperkey-unload")
 
     def on_release(key):
         global _toggle_lock
+
+        # Re-arm before the shutdown check so a latch never outlives its press.
+        latched.discard(key)
 
         if state.shutdown_event.is_set():
             return
