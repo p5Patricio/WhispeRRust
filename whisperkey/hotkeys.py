@@ -24,6 +24,8 @@ if os.environ.get("XDG_SESSION_TYPE") == "wayland":
 
 # Cadencia del sondeo que cierra el buffer en cuanto llega la cola del audio.
 _TAIL_POLL_INTERVAL_S = 0.005
+# How long the "no model" notice stays on screen.
+_NO_MODEL_HIDE_MS = 3000
 
 
 def _finish_recording(state: AppState, overlay=None) -> None:
@@ -54,6 +56,18 @@ def _close_when_tail_captured(state: AppState, max_wait: float) -> None:
         time.sleep(_TAIL_POLL_INTERVAL_S)
     state.stop_recording()
     state.put_sentinel()
+
+
+def no_model_message(state: AppState) -> str:
+    """What to tell the user when they press a dictation key with no model loaded.
+
+    A bare beep gave no hint about why nothing happened, nor what to do next.
+    """
+    if state.get_loading():
+        return "El modelo de voz aún no está listo"
+    if state.get_load_error() is not None:
+        return "No se pudo cargar el modelo de voz. Usa Reintentar en la bandeja"
+    return "No hay un modelo de voz cargado. Cárgalo desde la bandeja"
 
 
 def _cancel_recording(state: AppState, overlay=None, sounds=None) -> None:
@@ -153,6 +167,10 @@ def start_listener(
                 if key not in latched:
                     latched.add(key)
                     sounds.play_error()
+                    if overlay is not None:
+                        overlay.show_error(
+                            no_model_message(state), auto_hide_ms=_NO_MODEL_HIDE_MS
+                        )
                 return
             # Allow load_model_key to work even when model is not loaded.
 

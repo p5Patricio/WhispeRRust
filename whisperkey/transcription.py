@@ -22,8 +22,13 @@ from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
 
-from whisperkey.engine import WhisperServer, resolve_server_exe
-from whisperkey.errors import ModelLoadError
+from whisperkey.engine import EngineStoppedError, WhisperServer, resolve_server_exe
+from whisperkey.errors import (
+    IncompleteDownloadError,
+    LoadFailure,
+    ModelLoadError,
+    classify_load_error,
+)
 from whisperkey.history import add_entry, trim
 from whisperkey.state import AppState
 
@@ -166,7 +171,9 @@ def _download_file(url: str, dest: pathlib.Path, desc: str) -> None:
                 desc, attempt, _DOWNLOAD_ATTEMPTS, exc,
             )
 
-    raise RuntimeError(f"No se pudo descargar {desc} tras {_DOWNLOAD_ATTEMPTS} intentos: {last_exc}")
+    raise RuntimeError(
+        f"No se pudo descargar {desc} tras {_DOWNLOAD_ATTEMPTS} intentos: {last_exc}"
+    ) from last_exc
 
 
 def _download_once(url: str, dest: pathlib.Path, desc: str) -> None:
@@ -194,7 +201,9 @@ def _download_once(url: str, dest: pathlib.Path, desc: str) -> None:
                             pbar.update(len(chunk))
 
         if total is not None and written != total:
-            raise IOError(f"descarga incompleta: {written} de {total} bytes")
+            raise IncompleteDownloadError(
+                f"descarga incompleta: {written} de {total} bytes"
+            )
 
         tmp.replace(dest)
     except BaseException:
@@ -373,33 +382,58 @@ def _start_server(config: dict, model_path: pathlib.Path, overlay=None) -> Whisp
             last_exc = exc
             logger.warning("No se pudo iniciar el motor '%s': %s", dev, exc)
 
-    raise ModelLoadError(f"No se pudo iniciar ningún motor de transcripción: {last_exc}")
+    raise ModelLoadError(
+        f"No se pudo iniciar ningún motor de transcripción: {last_exc}"
+    ) from last_exc
 
 
 # ----------------------------------------------------------------------
 # Public API used by __main__ / tray
 # ----------------------------------------------------------------------
 
-def load_model(state: AppState, config: dict, sounds, overlay=None) -> None:
-    """Provision engine + model and start the resident whisper-server."""
+def load_model(
+    state: AppState,
+    config: dict,
+    sounds,
+    overlay=None,
+    on_failure: Callable[[LoadFailure], None] | None = None,
+) -> None:
+    """Provision engine + model and start the resident whisper-server.
+
+    On failure the classified `LoadFailure` is stored in *state* (the tray shows
+    it until a later load succeeds) and handed to *on_failure*, which the caller
+    uses to show a persistent message with a retry action. The raw exception
+    stays in the log.
+    """
     if state.get_model() is not None or state.get_loading():
         return
 
     state.set_loading(True)
+    state.set_load_error(None)
     try:
         model_name = _resolve_model_name(config)
         model_path = _ensure_model(model_name, overlay)
         server = _start_server(config, model_path, overlay)
         state.set_model(server)
+        state.set_load_error(None)
         sounds.play_ready()
         logger.info("Modelo %s residente y listo para transcripción.", model_name)
         if overlay is not None:
             overlay.hide()
     except Exception as exc:
         logger.exception("Error al cargar el motor de transcripción")
+        failure = classify_load_error(exc)
+        # Set before `loading` is cleared so the tray goes loading -> error and
+        # never flashes the plain "no model" state in between.
+        state.set_load_error(failure)
         sounds.play_error()
         if overlay is not None:
-            overlay.show_error(f"Error al cargar modelo: {exc}")
+            overlay.show_error(failure.overlay)
+        if on_failure is not None:
+            try:
+                on_failure(failure)
+            except Exception:
+                logger.exception("Falló el aviso de error de carga")
         raise ModelLoadError(f"Error al cargar el motor de transcripción: {exc}") from exc
     finally:
         state.set_loading(False)
@@ -573,6 +607,17 @@ class _DictationParts:
         return " ".join(p for p in parts if p).strip()
 
 
+def describe_transcription_error(exc: BaseException) -> str:
+    """Plain-language text for a failed transcription; the detail stays in the log."""
+    if isinstance(exc, EngineStoppedError):
+        return "El motor de voz está detenido. Vuelve a cargar el modelo"
+    if isinstance(exc, (requests.Timeout, TimeoutError)):
+        return "La transcripción tardó demasiado. Inténtalo de nuevo"
+    if isinstance(exc, requests.ConnectionError):
+        return "El motor de voz no respondió. Inténtalo de nuevo"
+    return "No se pudo transcribir el audio. Inténtalo de nuevo"
+
+
 def _transcribe_buffer(
     buffer: list,
     state: AppState,
@@ -638,7 +683,7 @@ def _transcribe_buffer(
     server = state.get_model()
     if server is None:
         logger.error("No se puede transcribir: el motor no está cargado.")
-        _fail_overlay("El motor de transcripción no está cargado.")
+        _fail_overlay("El modelo de voz no está cargado")
         return
 
     temp_path = _prepare_wav(buffer, sample_rate, min_frames, channels)
@@ -657,7 +702,7 @@ def _transcribe_buffer(
     except Exception as exc:
         logger.exception("Error en transcripción")
         sounds.play_error()
-        _fail_overlay(f"Error de transcripción: {exc}")
+        _fail_overlay(describe_transcription_error(exc))
     finally:
         try:
             os.unlink(temp_path)

@@ -203,3 +203,83 @@ class TestStartTray:
         thread.join(timeout=2)
         assert quit_called
         assert state.shutdown_event.is_set()
+
+
+class TestErrorState:
+    @staticmethod
+    def _failure(kind: str = "network"):
+        from whisperkey.errors import LoadFailure
+
+        return LoadFailure(
+            kind=kind,
+            message="m",
+            overlay="o",
+            tray="Sin conexión: no se pudo descargar el modelo",
+        )
+
+    def test_status_priority(self) -> None:
+        state = AppState()
+        assert tray.tray_status(state) == "idle"
+        state.set_load_error(self._failure())
+        assert tray.tray_status(state) == "error"
+        state.set_loading(True)  # a retry in progress shows as loading
+        assert tray.tray_status(state) == "loading"
+        state.set_loading(False)
+        state.set_model("tiny")
+        assert tray.tray_status(state) == "ready"
+
+    def test_clearing_the_error_returns_to_idle(self) -> None:
+        state = AppState()
+        state.set_load_error(self._failure())
+        assert tray.tray_status(state) == "error"
+        state.set_load_error(None)
+        assert tray.tray_status(state) == "idle"
+
+    def test_error_uses_the_error_icon_and_explains_itself(self, monkeypatch) -> None:
+        loaded: list[str] = []
+        monkeypatch.setattr(tray, "_load_icon", lambda name, color: loaded.append(name) or name)
+        icon = MagicMock()
+        state = AppState()
+        state.set_load_error(self._failure())
+
+        tray._update_tray_icon(icon, state, {"hotkeys": {"ptt": "f9"}})
+
+        assert loaded == ["tray_error.png"]
+        assert "Sin conexión" in icon.title
+        assert "Reintentar carga" in icon.title
+        assert len(icon.title) <= 128
+
+    def test_error_icon_asset_exists(self) -> None:
+        assert (tray._assets_dir() / "tray_error.png").exists()
+
+    def test_menu_offers_retry_after_a_failure(self, mock_pystray: tuple, mock_image: None) -> None:
+        icons, _ = mock_pystray
+        state = AppState()
+        state.set_load_error(self._failure())
+        thread = _run_tray_in_thread(
+            state, {"hotkeys": {"ptt": "f9"}}, lambda: None, lambda: None, lambda i: None
+        )
+        time.sleep(0.1)
+        labels = [text for text, _ in icons[0].menu.items]
+        state.shutdown_event.set()
+        thread.join(timeout=2)
+
+        assert "Reintentar carga" in labels
+        assert "Cargar modelo" not in labels
+
+    def test_retry_item_triggers_the_load(self, mock_pystray: tuple, mock_image: None) -> None:
+        icons, _ = mock_pystray
+        state = AppState()
+        state.set_load_error(self._failure())
+        loads: list[int] = []
+        thread = _run_tray_in_thread(
+            state, {"hotkeys": {"ptt": "f9"}}, lambda: loads.append(1), lambda: None, lambda i: None
+        )
+        time.sleep(0.1)
+        for text, action in icons[0].menu.items:
+            if text == "Reintentar carga":
+                action(icons[0], None)
+        state.shutdown_event.set()
+        thread.join(timeout=2)
+
+        assert loads == [1]

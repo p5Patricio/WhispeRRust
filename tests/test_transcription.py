@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+import requests
 
 from whisperkey import transcription
 from whisperkey.errors import ModelLoadError
@@ -600,3 +601,146 @@ class TestDownloadProgressAndCleanup:
             transcription._download_file(self.URL, tmp_path / "m.bin", "m.bin")
 
         assert list(tmp_path.glob("*.part")) == []
+
+
+class TestLoadFailureState:
+    """A failed load must be visible (tray, retry) and clear on success."""
+
+    @staticmethod
+    def _failing(monkeypatch, exc: Exception) -> None:
+        def failing_dl(*a, **k):
+            raise exc
+
+        monkeypatch.setattr(transcription, "_download_file", failing_dl)
+
+    def test_failure_sets_a_classified_error(self, isolated_home, fake_sounds, monkeypatch) -> None:
+        import requests
+
+        self._failing(monkeypatch, requests.ConnectionError("offline"))
+        state = AppState(audio_queue_maxsize=10)
+
+        with pytest.raises(ModelLoadError):
+            transcription.load_model(state, _config(), fake_sounds)
+
+        assert state.get_load_error().kind == "network"
+        assert state.get_loading() is False
+        assert state.get_model() is None
+
+    def test_overlay_gets_plain_text_not_the_raw_exception(
+        self, isolated_home, fake_sounds, monkeypatch
+    ) -> None:
+        self._failing(monkeypatch, RuntimeError("Traceback (most recent call last)"))
+        overlay = MagicMock()
+        state = AppState(audio_queue_maxsize=10)
+
+        with pytest.raises(ModelLoadError):
+            transcription.load_model(state, _config(), fake_sounds, overlay)
+
+        message = overlay.show_error.call_args.args[0]
+        assert "Traceback" not in message
+        assert message == state.get_load_error().overlay
+
+    def test_on_failure_receives_the_failure(self, isolated_home, fake_sounds, monkeypatch) -> None:
+        self._failing(monkeypatch, PermissionError("denied"))
+        seen: list = []
+        state = AppState(audio_queue_maxsize=10)
+
+        with pytest.raises(ModelLoadError):
+            transcription.load_model(
+                state, _config(), fake_sounds, on_failure=seen.append
+            )
+
+        assert [f.kind for f in seen] == ["disk"]
+
+    def test_a_broken_on_failure_does_not_mask_the_load_error(
+        self, isolated_home, fake_sounds, monkeypatch
+    ) -> None:
+        self._failing(monkeypatch, RuntimeError("x"))
+
+        def broken(_failure) -> None:
+            raise ValueError("ui exploded")
+
+        with pytest.raises(ModelLoadError):
+            transcription.load_model(
+                AppState(audio_queue_maxsize=10), _config(), fake_sounds, on_failure=broken
+            )
+
+    def test_successful_retry_clears_the_error(self, isolated_home, fake_sounds, monkeypatch) -> None:
+        self._failing(monkeypatch, RuntimeError("x"))
+        state = AppState(audio_queue_maxsize=10)
+        with pytest.raises(ModelLoadError):
+            transcription.load_model(state, _config(), fake_sounds)
+        assert state.get_load_error() is not None
+
+        (isolated_home / ".whisperkey" / "models" / "ggml-tiny.bin").write_text("m")
+        monkeypatch.setattr(transcription, "_start_server", lambda cfg, mp, ov=None: FakeServer())
+        transcription.load_model(state, _config(), fake_sounds)
+
+        assert state.get_load_error() is None
+        assert state.get_model() is not None
+
+    def test_error_is_cleared_when_a_retry_starts(self, isolated_home, fake_sounds, monkeypatch) -> None:
+        (isolated_home / ".whisperkey" / "models" / "ggml-tiny.bin").write_text("m")
+        state = AppState(audio_queue_maxsize=10)
+        state.set_load_error("stale")
+        seen: list = []
+
+        def spy(cfg, mp, ov=None):
+            seen.append(state.get_load_error())
+            return FakeServer()
+
+        monkeypatch.setattr(transcription, "_start_server", spy)
+        transcription.load_model(state, _config(), fake_sounds)
+
+        assert seen == [None]
+
+    def test_download_retries_keep_the_original_cause(self, tmp_path, monkeypatch) -> None:
+        import requests
+        from whisperkey.errors import classify_load_error
+
+        def offline(*a, **k):
+            raise requests.ConnectionError("offline")
+
+        monkeypatch.setattr("requests.get", offline)
+        with pytest.raises(RuntimeError) as info:
+            transcription._download_file("http://x/m.bin", tmp_path / "m.bin", "m.bin")
+
+        assert classify_load_error(info.value).kind == "network"
+
+    def test_truncated_download_is_still_an_ioerror(self) -> None:
+        from whisperkey.errors import IncompleteDownloadError
+
+        assert issubclass(IncompleteDownloadError, IOError)
+
+
+class TestDescribeTranscriptionError:
+    @pytest.mark.parametrize(
+        "exc,expected",
+        [
+            (transcription.EngineStoppedError("x"), "El motor de voz está detenido"),
+            (TimeoutError("x"), "tardó demasiado"),
+            (requests.Timeout("x"), "tardó demasiado"),
+            (requests.ConnectionError("x"), "no respondió"),
+            (RuntimeError("Traceback boom"), "No se pudo transcribir"),
+        ],
+    )
+    def test_messages(self, exc: Exception, expected: str) -> None:
+        assert expected in transcription.describe_transcription_error(exc)
+
+    def test_raw_detail_never_reaches_the_pill(self, isolated_home) -> None:
+        class BoomServer(FakeServer):
+            def transcribe(self, *a, **k):
+                raise RuntimeError("HTTP 500 C:\\secret\\trace")
+
+        state = AppState(audio_queue_maxsize=10)
+        state.set_model(BoomServer())
+        overlay = MagicMock()
+
+        transcription._transcribe_buffer(
+            [_voice(secs=0.2)], state, lambda t: None, MagicMock(),
+            16000, 100, 1, None, "", overlay,
+        )
+
+        message = overlay.show_error.call_args.args[0]
+        assert "secret" not in message and "500" not in message
+        assert "No se pudo transcribir" in message

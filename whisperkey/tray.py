@@ -36,14 +36,30 @@ def _load_icon(name: str, fallback_color: str) -> Image.Image:
     return image
 
 
+def tray_status(state: AppState) -> str:
+    """One of "loading", "ready", "error" or "idle" for the tray icon and menu."""
+    if state.get_loading():
+        return "loading"
+    if state.get_model() is not None:
+        return "ready"
+    if state.get_load_error() is not None:
+        return "error"
+    return "idle"
+
+
 def _update_tray_icon(icon, state: AppState, config: dict | None = None) -> None:
     ptt_key = config["hotkeys"]["ptt"] if config else "PTT"
-    if state.get_loading():
+    status = tray_status(state)
+    if status == "loading":
         icon.icon = _load_icon("tray_loading.png", "yellow")
         icon.title = "WhisperKey \u2014 Cargando modelo..."
-    elif state.get_model() is not None:
+    elif status == "ready":
         icon.icon = _load_icon("tray_ready.png", "green")
         icon.title = f"WhisperKey \u2014 Listo | PTT: {ptt_key}"
+    elif status == "error":
+        icon.icon = _load_icon("tray_error.png", "red")
+        failure = state.get_load_error()
+        icon.title = f"WhisperKey \u2014 {failure.tray}. Clic derecho: Reintentar carga"
     else:
         icon.icon = _load_icon("tray_idle.png", "gray")
         icon.title = "WhisperKey \u2014 Sin modelo (clic derecho para cargar)"
@@ -93,6 +109,8 @@ def start_tray(
         items: list = []
         if state.get_model() is not None:
             items.append(pystray.MenuItem("Descargar modelo", _unload))
+        elif state.get_load_error() is not None:
+            items.append(pystray.MenuItem("Reintentar carga", _load))
         else:
             items.append(pystray.MenuItem("Cargar modelo", _load))
         items.append(pystray.MenuItem("Configuración", _settings))
@@ -106,12 +124,7 @@ def start_tray(
         """Actualiza el ícono y el menú de bandeja cuando cambia el estado del modelo."""
         last_status: str | None = None
         while not state.shutdown_event.is_set():
-            if state.get_loading():
-                current = "loading"
-            elif state.get_model() is not None:
-                current = "ready"
-            else:
-                current = "idle"
+            current = tray_status(state)
             if current != last_status:
                 try:
                     _update_tray_icon(icon, state, config)

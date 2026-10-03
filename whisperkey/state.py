@@ -33,6 +33,9 @@ class AppState:
     is_loading: bool = False
     load_model_requested: bool = False
     unload_model_requested: bool = False
+    # LoadFailure of the last model/engine load, None while healthy. Drives the
+    # tray's error icon and the "no model" message on a hotkey press.
+    load_error: Any = None
     audio_queue_maxsize: int = 0
     audio_queue: queue.Queue = field(init=False)
     lock: threading.RLock = field(default_factory=threading.RLock)
@@ -71,6 +74,15 @@ class AppState:
     def get_loading(self) -> bool:
         with self.lock:
             return self.is_loading
+
+    def set_load_error(self, failure: Any) -> None:
+        """Record the last load failure (a ``LoadFailure``), or None to clear it."""
+        with self.lock:
+            self.load_error = failure
+
+    def get_load_error(self) -> Any:
+        with self.lock:
+            return self.load_error
 
     def is_recording(self) -> bool:
         """True while the user is holding/toggling the hotkey."""

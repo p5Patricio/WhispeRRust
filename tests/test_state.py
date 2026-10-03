@@ -207,3 +207,15 @@ class TestAppStateThreadSafety:
             remaining.append(state.audio_queue.get_nowait())
         assert all(item in ("chunk", "RESET") for item in remaining)
         assert "RESET" in remaining or not remaining
+
+
+class TestLoadError:
+    def test_defaults_to_no_error(self) -> None:
+        assert AppState().get_load_error() is None
+
+    def test_set_and_clear(self) -> None:
+        state = AppState()
+        state.set_load_error("failure")
+        assert state.get_load_error() == "failure"
+        state.set_load_error(None)
+        assert state.get_load_error() is None

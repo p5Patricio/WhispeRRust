@@ -425,3 +425,54 @@ class TestTailWindowClosesEarly:
 def hotkeys_state_tail_blocks() -> int:
     from whisperkey.state import PTT_TAIL_BLOCKS
     return PTT_TAIL_BLOCKS
+
+
+class TestNoModelFeedback:
+    """Pressing a dictation key with no model must say why, not only beep."""
+
+    def test_press_shows_one_overlay_message(self, listener_deps: tuple) -> None:
+        state, sounds, overlay, config, captured_callbacks, _ = listener_deps
+        state.clear_model()
+        hotkeys.start_listener(state, config, overlay, sounds)
+        on_press = captured_callbacks["on_press"]
+
+        for _ in range(10):  # key auto-repeat
+            on_press(kb.Key.f9)
+
+        overlay.show_error.assert_called_once()
+        assert state.get_ptt() is False
+        overlay.show_ptt.assert_not_called()
+
+    def test_message_rearms_after_release(self, listener_deps: tuple) -> None:
+        state, sounds, overlay, config, captured_callbacks, _ = listener_deps
+        state.clear_model()
+        hotkeys.start_listener(state, config, overlay, sounds)
+        on_press = captured_callbacks["on_press"]
+        on_release = captured_callbacks["on_release"]
+
+        on_press(kb.Key.f10)
+        on_release(kb.Key.f10)
+        on_press(kb.Key.f10)
+
+        assert overlay.show_error.call_count == 2
+
+    def test_works_without_an_overlay(self, listener_deps: tuple) -> None:
+        state, sounds, _, config, captured_callbacks, _ = listener_deps
+        state.clear_model()
+        hotkeys.start_listener(state, config, None, sounds)
+        captured_callbacks["on_press"](kb.Key.f9)
+        sounds.play_error.assert_called_once()
+
+    def test_message_while_loading(self) -> None:
+        state = AppState()
+        state.set_loading(True)
+        assert hotkeys.no_model_message(state) == "El modelo de voz aún no está listo"
+
+    def test_message_after_a_failed_load_points_to_retry(self) -> None:
+        state = AppState()
+        state.set_load_error(object())
+        message = hotkeys.no_model_message(state)
+        assert "No se pudo cargar" in message and "Reintentar" in message
+
+    def test_message_when_nothing_is_loaded(self) -> None:
+        assert "Cárgalo" in hotkeys.no_model_message(AppState())

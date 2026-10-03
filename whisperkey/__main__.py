@@ -225,10 +225,18 @@ def main() -> None:
     state = AppState(audio_queue_maxsize=queue_maxsize)
     overlay = RecordingOverlay(config)
 
+    def _show_load_failure(failure) -> None:
+        """Offer a retry for a failed load. Safe from any thread."""
+        from whisperkey.failure_dialog import show_load_failure
+
+        # Tk windows may only be built on the main thread.
+        root.after(0, lambda: show_load_failure(root, failure, _do_load))
+
     def _do_load() -> None:
         threading.Thread(
             target=load_model,
             args=(state, config, sounds, overlay),
+            kwargs={"on_failure": _show_load_failure},
             daemon=True,
         ).start()
 
@@ -270,7 +278,7 @@ def main() -> None:
         if splash is not None:
             splash.set_status("Cargando modelo Whisper...")
         try:
-            load_model(state, config, sounds, overlay)
+            load_model(state, config, sounds, overlay, on_failure=_show_load_failure)
         except Exception as exc:
             log.exception("Error al cargar modelo Whisper: %s", exc)
         finally:
