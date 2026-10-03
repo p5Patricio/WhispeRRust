@@ -26,7 +26,7 @@ from whisperkey import config as config_module
 from whisperkey import settings_model as model
 from whisperkey.downloads import format_progress
 from whisperkey.history import clear, get_entries
-from whisperkey.keys import captured_key_name, friendly_key_name, is_valid_key
+from whisperkey.keys import captured_key_name, first_key, friendly_key_name, is_valid_key
 from whisperkey.platform import get_platform
 
 log = logging.getLogger(__name__)
@@ -42,13 +42,6 @@ _TAB_SYSTEM = "Sistema"
 _DEFAULT_MIC = "Predeterminado del sistema"
 # Width available to the text of a setting row: the control sits on the right.
 _ROW_TEXT_WRAP = 290
-
-
-def _first_key(value) -> str:
-    """Primera tecla de un valor de config que puede ser una lista (toggle)."""
-    if isinstance(value, (list, tuple)):
-        return value[0] if value else ""
-    return value
 
 
 class _KeyCaptureDialog:
@@ -498,11 +491,11 @@ class SettingsGUI:
 
         self._ptt_entry = campo(
             model.FIELD_PTT, "Mantén presionada la tecla mientras hablas.",
-            _first_key(hotkeys_cfg.get("ptt", "f9")),
+            first_key(hotkeys_cfg.get("ptt", "f9")),
         )
         self._toggle_entry = campo(
             model.FIELD_TOGGLE, "Una pulsación empieza a grabar y otra termina.",
-            _first_key(hotkeys_cfg.get("toggle", "f10")),
+            first_key(hotkeys_cfg.get("toggle", "f10")),
         )
         self._cancel_entry = campo(
             model.FIELD_CANCEL,

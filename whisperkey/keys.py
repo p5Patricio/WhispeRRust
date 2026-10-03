@@ -49,6 +49,13 @@ _FRIENDLY: dict[str, str] = {
 _FROM_FRIENDLY: dict[str, str] = {v.lower(): k for k, v in _FRIENDLY.items()}
 
 
+def first_key(value) -> str:
+    """First key of a config value that may be a list (``toggle`` once allowed one)."""
+    if isinstance(value, (list, tuple)):
+        return value[0] if value else ""
+    return value or ""
+
+
 def friendly_key_name(stored: str) -> str:
     """Text to show for the stored (pynput) key name *stored*."""
     key = (stored or "").strip()
