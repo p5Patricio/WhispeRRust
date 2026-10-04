@@ -776,3 +776,48 @@ class TestDescribeTranscriptionError:
         message = overlay.show_error.call_args.args[0]
         assert "secret" not in message and "500" not in message
         assert "No se pudo transcribir" in message
+
+
+class TestSerialWorker:
+    """Unload then load, submitted back to back, must run in that order."""
+
+    def test_unload_then_load_run_in_order(self) -> None:
+        state = AppState(audio_queue_maxsize=10)
+        released = threading.Event()
+        events: list[str] = []
+
+        class SlowServer:
+            def stop(self) -> None:
+                released.wait(timeout=5)  # unload is still in flight
+                events.append("stopped")
+
+        state.set_model(SlowServer())
+
+        def fake_load() -> None:
+            # A load that runs early would see the old model and be dropped.
+            events.append(f"load(model={'set' if state.get_model() else 'none'})")
+
+        worker = transcription.SerialWorker("test-serial")
+        done = threading.Event()
+        worker.submit(transcription.unload_model, state)
+        worker.submit(fake_load)
+        worker.submit(done.set)
+
+        time.sleep(0.05)
+        assert events == []  # load did not jump the queue
+        released.set()
+        assert done.wait(timeout=5)
+
+        assert events == ["stopped", "load(model=none)"]
+
+    def test_a_failing_task_does_not_stop_the_queue(self) -> None:
+        worker = transcription.SerialWorker("test-serial-fail")
+        ran = threading.Event()
+
+        def boom() -> None:
+            raise RuntimeError("boom")
+
+        worker.submit(boom)
+        worker.submit(ran.set)
+
+        assert ran.wait(timeout=5)

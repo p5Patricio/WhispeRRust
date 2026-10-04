@@ -19,7 +19,12 @@ from whisperkey.overlay import RecordingOverlay
 from whisperkey.platform import get_platform
 from whisperkey.restart import acquire_lock_for_start
 from whisperkey.state import AppState
-from whisperkey.transcription import load_model, transcription_worker, unload_model
+from whisperkey.transcription import (
+    SerialWorker,
+    load_model,
+    transcription_worker,
+    unload_model,
+)
 from whisperkey.tray import start_tray
 
 log = logging.getLogger(__name__)
@@ -267,13 +272,16 @@ def main() -> None:
         # Tk windows may only be built on the main thread.
         root.after(0, lambda: show_load_failure(root, failure, _do_load))
 
+    # Load and unload requests share one worker so they run in the order issued.
+    model_worker = SerialWorker("whisperkey-model")
+
     def _do_load() -> None:
-        threading.Thread(
-            target=load_model,
-            args=(state, config, sounds, overlay),
-            kwargs={"on_failure": _show_load_failure},
-            daemon=True,
-        ).start()
+        model_worker.submit(
+            load_model, state, config, sounds, overlay, on_failure=_show_load_failure
+        )
+
+    def _do_unload() -> None:
+        model_worker.submit(unload_model, state)
 
     # Audio stream (siempre activo) y listener de teclado. Se inician antes del
     # worker y del loader para que un fallo salga limpio, sin un servidor a medio
@@ -285,7 +293,7 @@ def main() -> None:
             overlay,
             sounds,
             on_load=_do_load,
-            on_unload=lambda: unload_model(state),
+            on_unload=_do_unload,
         )
     except StartupError as exc:
         _fail_startup(str(exc), root, platform, instance_lock)
@@ -394,7 +402,7 @@ def main() -> None:
         args=(state, config),
         kwargs={
             "on_load": _do_load,
-            "on_unload": lambda: unload_model(state),
+            "on_unload": _do_unload,
             "on_quit": _on_quit,
             "master": root,
         },

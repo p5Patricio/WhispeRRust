@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import queue
 import re
 import sys
 import tempfile
@@ -395,6 +396,40 @@ def _start_server(config: dict, model_path: pathlib.Path, overlay=None) -> Whisp
 # ----------------------------------------------------------------------
 # Public API used by __main__ / tray
 # ----------------------------------------------------------------------
+
+class SerialWorker:
+    """Runs submitted callables one at a time, in submission order.
+
+    Model load and unload used to run on independent daemon threads, so a quick
+    load after an unload could run first (and be dropped because the model was
+    still set) or be killed by the late unload. Funnelling both through one
+    worker makes the order the user asked for the order that happens. The
+    thread is a daemon so a long download never blocks interpreter exit.
+    """
+
+    def __init__(self, name: str = "whisperkey-serial") -> None:
+        self._name = name
+        self._queue: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._start_lock = threading.Lock()
+
+    def submit(self, fn: Callable[..., None], *args, **kwargs) -> None:
+        self._queue.put((fn, args, kwargs))
+        with self._start_lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, daemon=True, name=self._name
+                )
+                self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            fn, args, kwargs = self._queue.get()
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                logger.exception("Error en tarea serializada %s", getattr(fn, "__name__", fn))
+
 
 def load_model(
     state: AppState,

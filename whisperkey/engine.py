@@ -333,8 +333,11 @@ class WhisperServer:
 
     def start(self, ready_timeout: float = 90.0) -> None:
         """Launch the server and block until it accepts HTTP connections."""
-        self._stopped_by_user = False
-        self._launch(ready_timeout)
+        # Under the lock like restart(), so no recovery can interleave with the
+        # flag being cleared and the server coming up.
+        with self._lock:
+            self._stopped_by_user = False
+            self._launch(ready_timeout)
 
     def _launch(self, ready_timeout: float = 90.0) -> None:
         if self.is_alive():
@@ -440,8 +443,10 @@ class WhisperServer:
 
     def stop(self) -> None:
         """Stop the server for good: a user unload or quit, never revived."""
-        # Flag first and without the lock, so a restart that is waiting for the
-        # server to come up notices it and gives up instead of resurrecting it.
+        # Flag first and deliberately WITHOUT the lock: start()/restart() hold it
+        # for the whole launch, and this flag is what makes that launch give up.
+        # A plain bool store is atomic; load/unload ordering is serialized by
+        # the caller (see transcription.SerialWorker), not by this lock.
         self._stopped_by_user = True
         with self._lock:
             self._terminate()
