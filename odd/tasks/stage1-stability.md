@@ -159,6 +159,18 @@ are touched. Reversible if the user prefers voseo.
   ~/WhisperKey-backup-2026-10-04/. User testing dist/WhisperKey-Setup.exe built at 0adc52c
   (before the review fixes) -> rebuild needed before release.
 
+- Clean-install test by user: installer worked; two onboarding defects reported and fixed in
+  `8cf1579` (root window no longer shown; wizard hosted with root.mainloop() so worker-thread
+  after() calls work -> key capture completes; reproduced RuntimeError 'main thread is not in
+  main loop' under wait_window()).
+- Slice B native review (worktree at c6040e0, base 3e8a927) APPROVED + acknowledged
+  (review-3689d2f92de36707). Follow-up fixes: `179ca27` slow-but-healthy server not restarted
+  (timeout clamp(10x, 120, 900), probe before restart); `63c4fab` PortAudio refresh on reopen,
+  no stream leak on stop; `1a4b98f` load/unload serialized through one SerialWorker.
+  Suite 766 passed, 2 skipped. Installer rebuilt at 1a4b98f, sha256 b5c74235...
+- NOT reviewed natively: C1 (03a87b8..d020b33), C2 (..924a27e), D (..f054d78), and the follow-up
+  fixes after 70deba9. Reviewed boundary for slice B = c6040e0.
+
 ## Next step
 Local build of v1.5.0 (PyInstaller + ISCC) and manual smoke test; then, with explicit user confirmation:
 merge to main, tag v1.5.0, GitHub release with installer + .sha256. Native review still blocked
