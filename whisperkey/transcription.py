@@ -671,9 +671,17 @@ def _transcribe_buffer(
         logger.info("Transcripción exitosa (%d caracteres)", len(full))
         _clear_overlay()
         # The history is written before injecting so a failed paste does not
-        # lose the dictation: it can still be recovered from the history.
-        add_entry(full)
-        trim()
+        # lose the dictation: it can still be recovered from the history. A
+        # history failure (locked or corrupt file, full disk) must not stop the
+        # paste, which is what the user actually asked for.
+        try:
+            add_entry(full)
+            trim()
+        except Exception:
+            logger.exception(
+                "No se pudo guardar el dictado en el historial (%d caracteres)",
+                len(full),
+            )
         injection_fn(full)
         sounds.play_done()
 

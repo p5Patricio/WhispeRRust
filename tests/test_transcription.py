@@ -272,6 +272,38 @@ class TestTranscriptionWorker:
         assert texts == ["texto que no se pudo pegar"]
         sounds.play_done.assert_not_called()
 
+    def test_history_failure_does_not_block_the_paste(
+        self, isolated_home, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        secret = "texto privado que si se pega"
+
+        def broken_add_entry(_text: str) -> None:
+            raise OSError("history file is locked")
+
+        monkeypatch.setattr(transcription, "add_entry", broken_add_entry)
+        state = AppState(audio_queue_maxsize=10)
+        state.set_model(FakeServer(secret))
+        injected: list[str] = []
+        sounds = MagicMock()
+
+        with caplog.at_level("DEBUG"):
+            worker = threading.Thread(
+                target=transcription.transcription_worker,
+                args=(state, _config(), injected.append, sounds),
+                daemon=True,
+            )
+            worker.start()
+            state.audio_queue.put(_voice(secs=0.2))
+            state.put_sentinel()
+            assert _wait(lambda: injected)
+            self._stop_worker(state, worker)
+
+        assert injected == [secret]
+        sounds.play_done.assert_called_once()
+        assert "historial" in caplog.text
+        assert secret not in caplog.text
+
     def test_success_log_does_not_contain_dictated_text(
         self, isolated_home, caplog: pytest.LogCaptureFixture
     ) -> None:
