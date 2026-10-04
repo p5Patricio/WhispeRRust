@@ -361,6 +361,20 @@ class TestWriteConfigPersistence:
 
         assert config_module.load_config(str(path))["audio"]["device"] == ""
 
+    def test_device_is_persisted_into_a_config_from_an_older_version(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # A pre-1.5 file has no `device` line under [audio]; write_config
+        # rebuilds from the template, so the new key must still be saved.
+        path = tmp_path / "config.toml"
+        path.write_text(
+            "[audio]\nsample_rate = 16000\nchannels = 1\n", encoding="utf-8"
+        )
+
+        config_module.write_config(str(path), {"audio": {"device": "Mic X"}})
+
+        assert config_module.load_config(str(path))["audio"]["device"] == "Mic X"
+
     def test_write_leaves_no_temp_file_behind(self, tmp_path: pathlib.Path) -> None:
         config_dir = tmp_path / "cfg"
         config_dir.mkdir()
