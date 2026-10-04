@@ -400,7 +400,85 @@ class TestCorruptConfig:
         cfg = config_module.load_config(str(path))
 
         assert cfg == config_module.DEFAULTS
-        backup = tmp_path / "config.toml.bak"
-        assert backup.read_text(encoding="utf-8").startswith("[transcription]")
+        backups = list(tmp_path.glob("config.toml.bak-*"))
+        assert len(backups) == 1
+        assert backups[0].read_text(encoding="utf-8").startswith("[transcription]")
         # A fresh, valid file replaces the broken one, so the next launch works.
         assert config_module.load_config(str(path))["model"]["name"] == "auto"
+
+    def test_backup_failure_leaves_original_untouched_and_returns_defaults(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_dir = tmp_path / "cfg"
+        config_dir.mkdir()
+        path = config_dir / "config.toml"
+        original = b'[transcription]\nprompt = "unterminated\n'
+        path.write_bytes(original)
+
+        def boom(*_args, **_kwargs):
+            raise OSError("backup target is locked")
+
+        monkeypatch.setattr(config_module.os, "replace", boom)
+
+        cfg = config_module.load_config(str(path))
+
+        assert cfg == config_module.DEFAULTS
+        assert path.read_bytes() == original
+        assert [p.name for p in config_dir.iterdir()] == ["config.toml"]
+
+    def test_second_corruption_keeps_the_first_backup(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text("first = [broken\n", encoding="utf-8")
+        config_module.load_config(str(path))
+        path.write_text("second = [broken\n", encoding="utf-8")
+        config_module.load_config(str(path))
+
+        contents = sorted(
+            p.read_text(encoding="utf-8") for p in tmp_path.glob("config.toml.bak-*")
+        )
+        assert contents == ["first = [broken\n", "second = [broken\n"]
+
+    def test_backup_names_do_not_collide_within_the_same_second(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(config_module, "_backup_timestamp", lambda: "20261004-120000")
+        path = tmp_path / "config.toml"
+        path.write_text("a = [broken\n", encoding="utf-8")
+        config_module.load_config(str(path))
+        path.write_text("b = [broken\n", encoding="utf-8")
+        config_module.load_config(str(path))
+
+        names = sorted(p.name for p in tmp_path.glob("config.toml.bak-*"))
+        assert names == [
+            "config.toml.bak-20261004-120000",
+            "config.toml.bak-20261004-120000-1",
+        ]
+
+    def test_invalid_utf8_file_is_recovered(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "config.toml"
+        path.write_bytes(b'[model]\nname = "\xff\xfe\xfa"\n')
+
+        cfg = config_module.load_config(str(path))
+
+        assert cfg == config_module.DEFAULTS
+        assert len(list(tmp_path.glob("config.toml.bak-*"))) == 1
+        assert config_module.load_config(str(path))["model"]["name"] == "auto"
+
+    def test_default_write_failure_returns_defaults_without_raising(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text("x = [broken\n", encoding="utf-8")
+
+        def locked(*_args, **_kwargs):
+            raise PermissionError("config.toml is locked")
+
+        monkeypatch.setattr(config_module, "_write_default_config", locked)
+
+        cfg = config_module.load_config(str(path))
+
+        assert cfg == config_module.DEFAULTS
+        # The corrupt file was moved to a backup before the failed write.
+        assert len(list(tmp_path.glob("config.toml.bak-*"))) == 1

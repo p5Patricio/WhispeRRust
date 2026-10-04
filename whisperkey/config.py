@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import datetime
 import logging
 import os
 import pathlib
@@ -488,6 +489,59 @@ def write_config(path: str | None, config_dict: dict) -> None:
     _atomic_write_text(p, "".join(out_lines))
 
 
+def _backup_timestamp() -> str:
+    """Timestamp used in backup names; a function so tests can pin it."""
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def _unique_backup_path(path: pathlib.Path) -> pathlib.Path:
+    """Backup path next to *path* that never overwrites an earlier backup."""
+    base = path.with_name(f"{path.name}.bak-{_backup_timestamp()}")
+    candidate = base
+    counter = 1
+    while candidate.exists():
+        candidate = base.with_name(f"{base.name}-{counter}")
+        counter += 1
+    return candidate
+
+
+def _recover_from_corrupt_config(path: pathlib.Path, exc: Exception) -> dict:
+    """Return defaults for a corrupt *path*, keeping the user's bytes safe.
+
+    The bad file is moved to a unique ``config.toml.bak-<timestamp>`` before
+    fresh defaults are written. If it cannot be moved, nothing is overwritten
+    and the app runs on in-memory defaults; likewise if the new file cannot be
+    written.
+    """
+    try:
+        backup = _unique_backup_path(path)
+        os.replace(path, backup)
+    except OSError as backup_exc:
+        log.warning(
+            "config.toml está dañado (%s) y no se pudo respaldar (%s). Se deja "
+            "el archivo intacto y se usan los valores por defecto en esta sesión.",
+            exc,
+            backup_exc,
+        )
+        return copy.deepcopy(DEFAULTS)
+
+    log.warning(
+        "config.toml está dañado (%s). Se guardó una copia en %s y se "
+        "restauran los valores por defecto.",
+        exc,
+        backup,
+    )
+    try:
+        _write_default_config(path)
+    except OSError as write_exc:
+        log.warning(
+            "No se pudo escribir el config por defecto (%s). Se usan los "
+            "valores por defecto en esta sesión.",
+            write_exc,
+        )
+    return copy.deepcopy(DEFAULTS)
+
+
 def load_config(path: str | None = None) -> dict:
     """Carga config.toml, fusiona con DEFAULTS y valida. Crea el archivo si no existe."""
     if path is None:
@@ -506,22 +560,12 @@ def load_config(path: str | None = None) -> dict:
     try:
         with open(p, "rb") as f:
             user_config = tomllib.load(f)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         # A corrupt file used to end the app with a silent exit on every
-        # launch. Keep the bad file for recovery and start from defaults.
-        backup = p.with_name(p.name + ".bak")
-        log.warning(
-            "config.toml está dañado (%s). Se guarda copia en %s y se "
-            "restauran los valores por defecto.",
-            exc,
-            backup,
-        )
-        try:
-            os.replace(p, backup)
-        except OSError as backup_exc:
-            log.warning("No se pudo respaldar el config dañado: %s", backup_exc)
-        _write_default_config(p)
-        return copy.deepcopy(DEFAULTS)
+        # launch. The user's file is only ever replaced after it was moved to
+        # a backup; if that is impossible, it is left untouched and this run
+        # uses in-memory defaults.
+        return _recover_from_corrupt_config(p, exc)
 
     config = _deep_merge(DEFAULTS, user_config)
     _validate(config)
