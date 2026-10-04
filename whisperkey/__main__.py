@@ -7,6 +7,7 @@ import pathlib
 import sys
 import threading
 from logging.handlers import RotatingFileHandler
+from typing import NoReturn
 
 from whisperkey import config as config_module
 from whisperkey import sounds
@@ -71,7 +72,7 @@ def _start_input(state, config, overlay, sounds, on_load, on_unload):
     return stream, listener
 
 
-def _fail_startup(message: str, root, platform, instance_lock) -> None:
+def _fail_startup(message: str, root, platform, instance_lock) -> NoReturn:
     """Muestra el error al usuario, libera recursos y termina con código 1."""
     try:
         from tkinter import messagebox
@@ -88,6 +89,29 @@ def _fail_startup(message: str, root, platform, instance_lock) -> None:
     except Exception:
         pass
     sys.exit(1)
+
+
+def _load_config_or_fail(config_path, root, platform, instance_lock) -> dict:
+    """Load the config or show why it could not be loaded and exit.
+
+    Any failure ends in the dialog, not only ValueError: validation imports
+    the keyboard layer lazily, so an ImportError there would otherwise escape
+    and the windowed build would exit without a word.
+    """
+    try:
+        return config_module.load_config(str(config_path))
+    except Exception as exc:
+        if isinstance(exc, ValueError):
+            log.error("Configuración inválida: %s", exc)
+        else:
+            log.exception("No se pudo cargar la configuración")
+        _fail_startup(
+            f"La configuración no es válida: {exc}\n\n"
+            f"Corrige {config_path} y vuelve a abrir WhisperKey.",
+            root,
+            platform,
+            instance_lock,
+        )
 
 
 def main() -> None:
@@ -151,17 +175,7 @@ def main() -> None:
 
     config_module.migrate_config_if_needed()
 
-    try:
-        config = config_module.load_config(str(config_path))
-    except ValueError as exc:
-        log.error("Configuración inválida: %s", exc)
-        _fail_startup(
-            f"La configuración no es válida: {exc}\n\n"
-            f"Corrige {config_path} y vuelve a abrir WhisperKey.",
-            root,
-            platform,
-            instance_lock,
-        )
+    config = _load_config_or_fail(config_path, root, platform, instance_lock)
 
     if first_run and sys.platform == "darwin":
         log.warning(
@@ -189,17 +203,7 @@ def main() -> None:
             config_module.write_config(str(config_path), {"app": {"first_run": False}})
 
     # Recargar configuración actualizada tras el onboarding
-    try:
-        config = config_module.load_config(str(config_path))
-    except ValueError as exc:
-        log.error("Configuración inválida: %s", exc)
-        _fail_startup(
-            f"La configuración no es válida: {exc}\n\n"
-            f"Corrige {config_path} y vuelve a abrir WhisperKey.",
-            root,
-            platform,
-            instance_lock,
-        )
+    config = _load_config_or_fail(config_path, root, platform, instance_lock)
 
     sounds.set_enabled(config["audio"].get("notification_sounds", True))
 

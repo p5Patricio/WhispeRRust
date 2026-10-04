@@ -81,3 +81,44 @@ class TestFailStartup:
         with pytest.raises(SystemExit):
             app._fail_startup("boom", MagicMock(), platform, object())
         platform.release_single_instance_lock.assert_called_once()
+
+
+class TestLoadConfigOrFail:
+    @staticmethod
+    def _run(monkeypatch, error: BaseException):
+        monkeypatch.setattr(
+            app.config_module, "load_config", MagicMock(side_effect=error)
+        )
+        fail = MagicMock(side_effect=SystemExit(1))
+        monkeypatch.setattr(app, "_fail_startup", fail)
+        with pytest.raises(SystemExit):
+            app._load_config_or_fail("cfg.toml", MagicMock(), MagicMock(), object())
+        return fail
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ImportError("No module named pynput"),
+            RuntimeError("unexpected"),
+            ValueError("hotkeys.ptt no es válida"),
+        ],
+    )
+    def test_any_load_failure_is_shown_to_the_user(self, monkeypatch, error) -> None:
+        fail = self._run(monkeypatch, error)
+
+        fail.assert_called_once()
+        message = fail.call_args.args[0]
+        assert "La configuración no es válida" in message
+        assert str(error) in message
+        assert "cfg.toml" in message
+
+    def test_returns_the_loaded_config(self, monkeypatch) -> None:
+        loaded = {"model": {"name": "auto"}}
+        monkeypatch.setattr(
+            app.config_module, "load_config", MagicMock(return_value=loaded)
+        )
+
+        assert (
+            app._load_config_or_fail("cfg.toml", MagicMock(), MagicMock(), object())
+            is loaded
+        )
