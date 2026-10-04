@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -122,3 +123,65 @@ class TestLoadConfigOrFail:
             app._load_config_or_fail("cfg.toml", MagicMock(), MagicMock(), object())
             is loaded
         )
+
+
+# ---------------------------------------------------------------------------
+# First-run wizard hosting
+# ---------------------------------------------------------------------------
+
+
+class _ThreadedWizard:
+    """Stand-in wizard whose worker thread reports back with after(), like the
+    key capture does from the pynput thread."""
+
+    def __init__(self, master):
+        import threading
+        import tkinter as tk
+
+        self.result = None
+        self._window = tk.Toplevel(master)
+
+        def worker():
+            self._window.after(0, self._finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish(self):
+        self.result = "captured"
+        self._window.destroy()
+
+
+def test_run_onboarding_delivers_results_from_worker_threads():
+    tk = pytest.importorskip("tkinter")
+    from whisperkey import __main__ as app
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("no display available")
+    root.withdraw()
+    created = []
+
+    def factory(master):
+        w = _ThreadedWizard(master)
+        created.append(w)
+        return w
+
+    # Safety net so a regression fails instead of hanging the suite.
+    root.after(5000, root.quit)
+    try:
+        app._run_onboarding(root, factory)
+        assert created[0].result == "captured"
+        # The root window must never be shown next to the wizard.
+        assert root.state() == "withdrawn"
+    finally:
+        root.destroy()
+
+
+def test_run_onboarding_returns_when_wizard_has_no_window():
+    from whisperkey import __main__ as app
+
+    root = MagicMock()
+    app._run_onboarding(root, lambda master: SimpleNamespace(_window=None))
+    root.mainloop.assert_not_called()
+    root.deiconify.assert_not_called()

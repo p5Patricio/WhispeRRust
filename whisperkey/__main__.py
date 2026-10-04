@@ -114,6 +114,36 @@ def _load_config_or_fail(config_path, root, platform, instance_lock) -> dict:
         )
 
 
+def _run_onboarding(root, wizard_factory) -> None:
+    """Show the first-run wizard and block until it closes.
+
+    The root window stays withdrawn: showing it left an empty window next to
+    the wizard. The wait uses ``root.mainloop()`` rather than
+    ``wait_window()``: the wizard's worker threads (key capture, mic test,
+    hardware probe) hand results to Tk with ``after()``, and tkinter only
+    accepts calls from other threads while ``mainloop()`` is dispatching.
+    Under ``wait_window()`` those calls raised and the key capture never
+    completed.
+    """
+    wizard = wizard_factory(master=root)
+    window = getattr(wizard, "_window", None)
+    if window is None:
+        return
+
+    def _on_destroy(event) -> None:
+        # <Destroy> also fires for every child widget of the window.
+        if event.widget is window:
+            root.quit()
+
+    window.bind("<Destroy>", _on_destroy, add="+")
+    try:
+        window.lift()
+        window.focus_force()
+    except Exception as exc:
+        log.debug("No se pudo traer el asistente al frente: %s", exc)
+    root.mainloop()
+
+
 def main() -> None:
     # Ocultar consola en Windows cuando corre desde pythonw.exe (sin consola).
     # Si se ejecuta desde python.exe, preservar la consola para poder debuguear.
@@ -191,14 +221,7 @@ def main() -> None:
         if _CTK_AVAILABLE:
             from whisperkey.onboarding import OnboardingWizard
 
-            # Mostrar la ventana principal temporalmente para el onboarding
-            root.deiconify()
-            wizard = OnboardingWizard(master=root)
-            # Esperar a que el wizard se cierre antes de continuar
-            if hasattr(wizard, "_window") and wizard._window is not None:
-                root.wait_window(wizard._window)
-            # Ocultar nuevamente después del onboarding
-            root.withdraw()
+            _run_onboarding(root, OnboardingWizard)
         else:
             # write_config rebuilds the file from the template, so pass the full
             # config: a partial dict would reset every other setting to defaults.
