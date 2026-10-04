@@ -50,6 +50,9 @@ class ManagedInputStream:
         self._device_name: str = audio_cfg.get("device", "")
 
         self._stream = None
+        # Guards publishing/reading ``_stream`` so stop() and a reopen in
+        # flight cannot leave a live stream behind that nobody will close.
+        self._stream_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._stalled = threading.Event()
         self._monitor: threading.Thread | None = None
@@ -88,10 +91,16 @@ class ManagedInputStream:
         monitor = self._monitor
         if monitor is not None and monitor is not threading.current_thread():
             monitor.join(timeout=5)
-        self._stream.stop()
+        # Any open still in flight sees the stop event under this lock and
+        # discards its stream, so what is read here is the final one.
+        with self._stream_lock:
+            stream = self._stream
+        stream.stop()
 
     def close(self) -> None:
-        self._stream.close()
+        with self._stream_lock:
+            stream = self._stream
+        stream.close()
 
     # ------------------------------------------------------------------
     # Capture
@@ -116,7 +125,27 @@ class ManagedInputStream:
             )
         return None
 
-    def _open(self) -> None:
+    @staticmethod
+    def _refresh_devices() -> None:
+        """Make PortAudio re-enumerate devices.
+
+        PortAudio freezes its device list when it is initialised, so after a
+        mic is unplugged and replugged every reopen keeps failing against the
+        stale list. Terminate/initialize is the documented way to refresh it in
+        python-sounddevice. It invalidates every open stream, which is safe
+        here only because this module owns the sole stream and has already
+        closed it before calling this.
+        """
+        try:
+            sd._terminate()
+            sd._initialize()
+        except Exception as exc:
+            log.warning("No se pudo refrescar la lista de dispositivos de audio: %s", exc)
+
+    def _open(self, refresh_devices: bool = False) -> bool:
+        """Open and publish a new stream; False if a stop() won the race."""
+        if refresh_devices:
+            self._refresh_devices()
         stream = sd.InputStream(
             device=self._resolve_device(),
             samplerate=self._sample_rate,
@@ -132,8 +161,18 @@ class ManagedInputStream:
             except Exception:
                 pass
             raise
-        self._last_beat = time.monotonic()
-        self._stream = stream
+        with self._stream_lock:
+            if not self._stop_event.is_set():
+                self._last_beat = time.monotonic()
+                self._stream = stream
+                return True
+        # stop() ran while this stream was opening: nobody would ever close it.
+        for method in ("stop", "close"):
+            try:
+                getattr(stream, method)()
+            except Exception:
+                pass
+        return False
 
     def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ARG002
         """PortAudio realtime callback: O(1), flags and enqueue only.
@@ -215,7 +254,8 @@ class ManagedInputStream:
                 pass
 
         try:
-            self._open()
+            if not self._open(refresh_devices=True):
+                return  # stopped on purpose while reopening
         except Exception as exc:
             self._failures += 1
             delay = min(_BACKOFF_MAX_S, _BACKOFF_BASE_S * 2 ** (self._failures - 1))

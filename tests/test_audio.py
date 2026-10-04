@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any, Callable
 from unittest.mock import MagicMock
@@ -54,13 +55,20 @@ class FakeInputStream:
 
 
 @pytest.fixture
-def mock_sounddevice(monkeypatch: pytest.MonkeyPatch):
+def portaudio_calls() -> list[str]:
+    """Ordered log of stream opens and PortAudio terminate/initialize calls."""
+    return []
+
+
+@pytest.fixture
+def mock_sounddevice(monkeypatch: pytest.MonkeyPatch, portaudio_calls: list[str]):
     """Replace sounddevice with a factory that captures InputStream instances."""
     streams: list[FakeInputStream] = []
 
     def fake_input_stream(*args: Any, **kwargs: Any) -> FakeInputStream:
         stream = FakeInputStream(*args, **kwargs)
         streams.append(stream)
+        portaudio_calls.append("open")
         return stream
 
     monkeypatch.setattr("sounddevice.InputStream", fake_input_stream)
@@ -68,6 +76,10 @@ def mock_sounddevice(monkeypatch: pytest.MonkeyPatch):
         {"name": "Mic 1", "max_input_channels": 2},
         {"name": "Mic 2", "max_input_channels": 2},
     ])
+
+    # Reopens refresh PortAudio's device list; never reach the real library.
+    monkeypatch.setattr("sounddevice._terminate", lambda: portaudio_calls.append("terminate"))
+    monkeypatch.setattr("sounddevice._initialize", lambda: portaudio_calls.append("initialize"))
 
     # Every start_stream spawns a supervisor; stop them all at teardown so none
     # outlives the patched sounddevice and reaches for the real microphone.
@@ -230,6 +242,66 @@ class TestSupervisor:
 
         assert self._wait_until(lambda: len(mock_sounddevice) == 2)
         assert len(attempts) == 3
+
+    def test_reopen_refreshes_portaudio_before_opening(
+        self, mock_sounddevice: list, portaudio_calls: list[str]
+    ) -> None:
+        state = AppState(audio_queue_maxsize=10)
+        audio.start_stream(state, self._config())
+        assert portaudio_calls == ["open"]  # first open never refreshes
+
+        mock_sounddevice[0]._started = False
+
+        assert self._wait_until(lambda: len(mock_sounddevice) == 2)
+        assert portaudio_calls == ["open", "terminate", "initialize", "open"]
+        # The dead stream is closed before PortAudio is torn down.
+        assert mock_sounddevice[0]._closed is True
+
+    def test_reopen_survives_a_failing_portaudio_refresh(
+        self, mock_sounddevice: list, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        state = AppState(audio_queue_maxsize=10)
+        audio.start_stream(state, self._config())
+
+        def boom() -> None:
+            raise RuntimeError("portaudio unavailable")
+
+        monkeypatch.setattr("sounddevice._terminate", boom)
+        mock_sounddevice[0]._started = False
+
+        assert self._wait_until(lambda: len(mock_sounddevice) == 2)
+
+    def test_stop_during_a_slow_open_closes_the_new_stream(
+        self, mock_sounddevice: list, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        state = AppState(audio_queue_maxsize=10)
+        stream = audio.ManagedInputStream(state, self._config())
+        stream._open()  # initial stream, as start() would
+        real_factory = audio.sd.InputStream
+        opening = threading.Event()
+        release = threading.Event()
+
+        def slow_factory(*args: Any, **kwargs: Any):
+            new = real_factory(*args, **kwargs)
+            opening.set()
+            release.wait(timeout=5)
+            return new
+
+        monkeypatch.setattr("sounddevice.InputStream", slow_factory)
+        first = mock_sounddevice[0]
+        result: list[bool] = []
+        opener = threading.Thread(target=lambda: result.append(stream._open()))
+        opener.start()
+        assert opening.wait(timeout=5)
+
+        stream._stop_event.set()  # stop() lands while the open is in flight
+        release.set()
+        opener.join(timeout=5)
+
+        assert result == [False]
+        leaked = mock_sounddevice[1]
+        assert leaked._closed is True and leaked._started is False
+        assert stream.current is first  # the discarded stream was never published
 
     def test_stop_ends_the_supervisor(self, mock_sounddevice: list) -> None:
         state = AppState(audio_queue_maxsize=10)
