@@ -390,6 +390,34 @@ class TestWriteConfigPersistence:
         assert [p.name for p in config_dir.iterdir()] == ["config.toml"]
 
 
+class TestHotkeyComboFallback:
+    def test_multi_key_toggle_loads_with_default_and_warns(
+        self, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text('[hotkeys]\ntoggle = ["ctrl", "alt", "d"]\n', encoding="utf-8")
+
+        with caplog.at_level("WARNING"):
+            cfg = config_module.load_config(str(path))
+
+        assert cfg["hotkeys"]["toggle"] == config_module.DEFAULTS["hotkeys"]["toggle"]
+        assert "ctrl" in caplog.text and "alt" in caplog.text
+        assert cfg["hotkeys"]["ptt"] == "f9"
+
+    def test_single_element_toggle_list_is_kept(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text('[hotkeys]\ntoggle = ["f11"]\n', encoding="utf-8")
+
+        assert config_module.load_config(str(path))["hotkeys"]["toggle"] == ["f11"]
+
+    def test_unknown_key_name_still_raises(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text('[hotkeys]\ntoggle = "not_a_key"\n', encoding="utf-8")
+
+        with pytest.raises(ValueError, match="hotkeys.toggle"):
+            config_module.load_config(str(path))
+
+
 class TestCorruptConfig:
     def test_corrupt_file_is_backed_up_and_defaults_returned(
         self, tmp_path: pathlib.Path

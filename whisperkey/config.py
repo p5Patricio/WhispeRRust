@@ -251,6 +251,28 @@ def _validate_hotkeys(hotkeys: dict) -> None:
     _check("cancel", hotkeys.get("cancel", ""), allow_empty=True)
 
 
+def _normalize_hotkeys(hotkeys: dict) -> None:
+    """Replace unsupported key combinations with the hotkey's default, in place.
+
+    Older configs may hold a list such as ["ctrl", "alt", "d"]. The listener
+    only ever matched its first element, so refusing to start would punish
+    users who upgrade; falling back to the default key keeps the app usable.
+    The file is not rewritten: write_config rebuilds the whole file from the
+    template, so persisting one value here would reset every other setting.
+    Settings saved from the UI replace the old value anyway.
+    """
+    value = hotkeys.get("toggle")
+    if isinstance(value, list) and len(value) > 1:
+        default = DEFAULTS["hotkeys"]["toggle"]
+        log.warning(
+            "hotkeys.toggle = %s es una combinación de teclas y no está "
+            "soportada; se usa la tecla por defecto '%s'.",
+            value,
+            default,
+        )
+        hotkeys["toggle"] = default
+
+
 def _atomic_write_text(path: pathlib.Path, text: str) -> None:
     """Write *text* to *path* so readers never see a partial file.
 
@@ -568,6 +590,7 @@ def load_config(path: str | None = None) -> dict:
         return _recover_from_corrupt_config(p, exc)
 
     config = _deep_merge(DEFAULTS, user_config)
+    _normalize_hotkeys(config["hotkeys"])
     _validate(config)
     return config
 
