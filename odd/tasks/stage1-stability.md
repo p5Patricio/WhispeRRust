@@ -145,6 +145,20 @@ are touched. Reversible if the user prefers voseo.
   TEXT_FAINT #8091AA, borders >=3:1). Parent inspected renders. Suite 742/3.
 - T16 prep: version 1.5.0 + CHANGELOG committed. Build/publish pending user confirmation.
 
+- 2026-10-04: slice A native review APPROVED and acknowledged (lineage review-4b6c6154bd5c65f4,
+  `review-acknowledged/v1`); reviewed boundary = 3e8a927. 11 advisory findings; the real ones
+  fixed: `5188884` history failure never blocks paste; `928f6ba` corrupt-config recovery never
+  loses the original (timestamped .bak, UnicodeDecodeError, in-memory fallback); `9aa6096`
+  multi-key hotkeys fall back to default instead of blocking startup; `96f7485` any config load
+  failure reaches the dialog, `_fail_startup` NoReturn; `c905b68` test for older configs;
+  `aac341a` no-ctk first_run write passes the full config (write_config rebuilds from template).
+  Suite 757 passed, 2 skipped.
+- Review of 3e8a927..aac341a (99 files, 6785 lines) consented but START refused:
+  `lens_context_budget_exceeded` (no authority created). Must be split into smaller candidates.
+- Clean-install test: dev instance + Startup .vbs + ~/.whisperkey moved to
+  ~/WhisperKey-backup-2026-10-04/. User testing dist/WhisperKey-Setup.exe built at 0adc52c
+  (before the review fixes) -> rebuild needed before release.
+
 ## Next step
 Local build of v1.5.0 (PyInstaller + ISCC) and manual smoke test; then, with explicit user confirmation:
 merge to main, tag v1.5.0, GitHub release with installer + .sha256. Native review still blocked
