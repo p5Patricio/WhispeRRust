@@ -200,7 +200,12 @@ def main() -> None:
             # Ocultar nuevamente después del onboarding
             root.withdraw()
         else:
-            config_module.write_config(str(config_path), {"app": {"first_run": False}})
+            # write_config rebuilds the file from the template, so pass the full
+            # config: a partial dict would reset every other setting to defaults.
+            config_module.write_config(
+                str(config_path),
+                config_module._deep_merge(config, {"app": {"first_run": False}}),
+            )
 
     # Recargar configuración actualizada tras el onboarding
     config = _load_config_or_fail(config_path, root, platform, instance_lock)
