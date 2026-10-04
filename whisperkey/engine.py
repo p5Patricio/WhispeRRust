@@ -41,13 +41,20 @@ _NESTED_BIN_SUBDIRS = ("", "Release", "bin", "build/bin")
 # field and transcribe using the startup flags only.
 _PARAM_TABLE_SENTINEL = b"response_format"
 
-# Form fields the /inference endpoint may accept, depending on build.
-# Inference timeout scales with the audio so a hung server is noticed in
-# seconds for a short dictation, while a long one still gets room to finish.
-_INFERENCE_TIMEOUT_FLOOR_S = 30.0
-_INFERENCE_TIMEOUT_FACTOR = 5.0
-_INFERENCE_TIMEOUT_CAP_S = 600.0
+# Inference timeout scales with the audio. Generous on purpose: a healthy
+# server on a slow CPU can take several times real time, and giving up early
+# loses the dictation and reloads the model for nothing. Hangs are caught by
+# the readiness probe in transcribe(), not by a tight timeout.
+_INFERENCE_TIMEOUT_FLOOR_S = 120.0
+_INFERENCE_TIMEOUT_FACTOR = 10.0
+_INFERENCE_TIMEOUT_CAP_S = 900.0
 
+# How long to wait for the server to answer a liveness probe after a timeout.
+_PROBE_TIMEOUT_S = 3.0
+
+_STOPPED_MESSAGE = "El motor de transcripción está detenido."
+
+# Form fields the /inference endpoint may accept, depending on build.
 _KNOWN_REQUEST_FIELDS = (
     "response_format",
     "temperature",
@@ -483,7 +490,7 @@ class WhisperServer:
         """
         with self._lock:
             if self._stopped_by_user:
-                raise EngineStoppedError("El motor de transcripción está detenido.")
+                raise EngineStoppedError(_STOPPED_MESSAGE)
             if self.is_alive():
                 return
             log.warning("whisper-server no está corriendo. Reiniciando el motor...")
@@ -495,7 +502,7 @@ class WhisperServer:
         """Replace a server that is alive but no longer answering (hung)."""
         with self._lock:
             if self._stopped_by_user:
-                raise EngineStoppedError("El motor de transcripción está detenido.")
+                raise EngineStoppedError(_STOPPED_MESSAGE)
             log.warning("whisper-server no responde. Reiniciando el motor...")
             self._terminate()
             self._launch()
@@ -546,9 +553,15 @@ class WhisperServer:
             resp = self._post_inference(wav_path, data, timeout)
         except (requests.ConnectionError, requests.Timeout) as exc:
             if self._stopped_by_user:
-                raise EngineStoppedError("El motor de transcripción está detenido.") from exc
+                raise EngineStoppedError(_STOPPED_MESSAGE) from exc
             log.warning("Fallo al contactar whisper-server (%s). Reintentando...", exc)
             if isinstance(exc, requests.Timeout):
+                if self._answers_probe():
+                    # Alive and listening, just slow: restarting would reload
+                    # the model and lose the dictation anyway, and a retry
+                    # would wait out another full timeout. Fail fast instead.
+                    log.warning("whisper-server sigue vivo pero es lento; sin reiniciar.")
+                    raise
                 # Alive but not answering: ensure_alive() would be a no-op and
                 # the retry would just wait out another long timeout.
                 self.restart()
@@ -563,6 +576,14 @@ class WhisperServer:
         except ValueError:
             return resp.text.strip()
         return (payload.get("text") or "").strip()
+
+    def _answers_probe(self) -> bool:
+        """True if the server answers a quick HTTP request (same probe as startup)."""
+        try:
+            self._session.get(self.base_url + "/", timeout=_PROBE_TIMEOUT_S)
+            return True
+        except Exception:
+            return False
 
     def _post_inference(self, wav_path: Path, data: dict[str, str], timeout: float):
         with open(wav_path, "rb") as fh:

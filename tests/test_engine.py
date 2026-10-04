@@ -271,10 +271,23 @@ def fake_engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return server, procs, wav
 
 
+def _fail_probe_after_start(server: WhisperServer, failures: int = 1) -> None:
+    """Make the next ``failures`` readiness GETs fail, then answer normally."""
+    remaining = {"n": failures}
+
+    def hook() -> None:
+        if remaining["n"] > 0:
+            remaining["n"] -= 1
+            raise requests.ConnectionError("not answering")
+
+    server._session.get_hook = hook
+
+
 class TestHungServerRecovery:
     def test_timeout_restarts_the_server_once_then_retries(self, fake_engine) -> None:
         server, procs, wav = fake_engine
         server.start()
+        _fail_probe_after_start(server)
         first_port = server.port
         server._session.post_outcomes = [requests.ReadTimeout("hung"), _ok_response("hola")]
 
@@ -291,6 +304,7 @@ class TestHungServerRecovery:
     def test_a_second_timeout_is_not_retried_again(self, fake_engine) -> None:
         server, procs, wav = fake_engine
         server.start()
+        _fail_probe_after_start(server)
         server._session.post_outcomes = [
             requests.ReadTimeout("hung"),
             requests.ReadTimeout("still hung"),
@@ -301,6 +315,28 @@ class TestHungServerRecovery:
 
         assert len(procs) == 2
         assert len(server._session.post_calls) == 2
+
+    def test_timeout_with_a_healthy_probe_does_not_restart(self, fake_engine) -> None:
+        """Slow is not hung: keep the model loaded and surface the timeout."""
+        server, procs, wav = fake_engine
+        server.start()
+        server._session.post_outcomes = [requests.ReadTimeout("slow"), _ok_response()]
+
+        with pytest.raises(requests.Timeout):
+            server.transcribe(wav)
+
+        assert len(procs) == 1
+        assert procs[0].terminated is False
+        assert len(server._session.post_calls) == 1
+
+    def test_timeout_with_a_failed_probe_restarts_exactly_once(self, fake_engine) -> None:
+        server, procs, wav = fake_engine
+        server.start()
+        _fail_probe_after_start(server)
+        server._session.post_outcomes = [requests.ReadTimeout("hung"), _ok_response("ok")]
+
+        assert server.transcribe(wav) == "ok"
+        assert len(procs) == 2
 
     def test_connection_error_with_live_process_does_not_restart(self, fake_engine) -> None:
         server, procs, wav = fake_engine
@@ -386,16 +422,16 @@ class TestUserStopIsFinal:
 
 class TestInferenceTimeout:
     def test_short_audio_uses_the_floor(self) -> None:
-        assert engine_mod.inference_timeout(2.0) == 30.0
+        assert engine_mod.inference_timeout(2.0) == 120.0
 
     def test_scales_with_duration(self) -> None:
-        assert engine_mod.inference_timeout(20.0) == 100.0
+        assert engine_mod.inference_timeout(30.0) == 300.0
 
     def test_is_capped(self) -> None:
-        assert engine_mod.inference_timeout(10_000.0) == 600.0
+        assert engine_mod.inference_timeout(10_000.0) == 900.0
 
     def test_unknown_duration_uses_the_floor(self) -> None:
-        assert engine_mod.inference_timeout(None) == 30.0
+        assert engine_mod.inference_timeout(None) == 120.0
 
     def test_request_uses_the_timeout_for_the_clip_length(
         self, fake_engine, tmp_path: Path
@@ -407,7 +443,7 @@ class TestInferenceTimeout:
 
         server.transcribe(long_clip)
 
-        assert server._session.post_calls[0]["timeout"] == 100.0
+        assert server._session.post_calls[0]["timeout"] == 200.0
 
 
 class TestLoopbackIgnoresProxy:
