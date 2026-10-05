@@ -45,8 +45,8 @@ Mode: off (source: no project/session TDD config for `web/`; no test runner in `
 - T1 done by delegated writer: SC tokens/fonts/components, sections split under `web/src/components/`, waveform motif, SC credit (navbar, "Hecho por" section, footer, meta author), copy to "tú", unverifiable metrics removed.
 - T2 done inline: parent fixed navbar overlap at 1024–1199px (desktop links now from 1200px), rebuilt `docs/`, reviewed light theme full page in the browser.
 - Evidence: commit 351d2eb `feat(web): redesign landing page with the Symmetrical Code design system`. `pnpm build`: pass. `pnpm lint`: pass, no warnings. Grep checks for Apple tokens/Google Fonts/voseo: empty.
-- Review: assessed medium, `review_due: slice_budget_reached` (4,294 changed lines incl. built `docs/`). Consent pending with the user.
+- Review: assessed medium, `review_due: slice_budget_reached`. User granted review, but START stopped with `lens_context_budget_exceeded` (candidate too large, mostly built `docs/` + lockfile). User chose to leave it unreviewed and publish; delivery under ordinary repository policy.
 
 ## Next step
 
-User decides review consent; then push/PR (user's decision, chain strategy question if splitting).
+Merged into `main` and pushed to publish on GitHub Pages (user request).
