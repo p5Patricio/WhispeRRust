@@ -1,0 +1,61 @@
+import Wordmark from '../ui/Wordmark';
+import { REPO_URL, SC_TAGLINE, SC_URL } from '../../constants';
+import './Footer.css';
+
+const PROJECT_LINKS = [
+  { label: 'Repositorio', href: REPO_URL },
+  { label: 'Versiones', href: `${REPO_URL}/releases` },
+  { label: 'Novedades', href: `${REPO_URL}/blob/main/CHANGELOG.md` },
+  { label: 'Documentación', href: `${REPO_URL}#readme` },
+  { label: 'Reportar un problema', href: `${REPO_URL}/issues` },
+  { label: 'Licencia MIT', href: `${REPO_URL}/blob/main/LICENSE` },
+];
+
+export default function Footer() {
+  return (
+    <footer className="footer">
+      <div className="container footer__inner">
+        <div className="footer__grid">
+          <div className="footer__studio">
+            <a href={SC_URL} target="_blank" rel="noopener noreferrer" aria-label="Symmetrical Code (se abre en una pestaña nueva)">
+              <Wordmark size={36} />
+            </a>
+            <p className="footer__tagline">{SC_TAGLINE}</p>
+          </div>
+
+          <nav aria-labelledby="footer-project">
+            <p id="footer-project" className="mono-label footer__label">
+              WhisperKey
+            </p>
+            <ul className="footer__links">
+              {PROJECT_LINKS.map((l) => (
+                <li key={l.href}>
+                  <a href={l.href} target="_blank" rel="noopener noreferrer">
+                    {l.label}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </nav>
+
+          <nav aria-labelledby="footer-studio">
+            <p id="footer-studio" className="mono-label footer__label">
+              Symmetrical Code
+            </p>
+            <ul className="footer__links">
+              <li>
+                <a href={SC_URL} target="_blank" rel="noopener noreferrer">
+                  Sitio del estudio
+                </a>
+              </li>
+            </ul>
+          </nav>
+        </div>
+
+        <p className="footer__legal">
+          © 2026 Symmetrical Code · WhisperKey es software libre bajo licencia MIT
+        </p>
+      </div>
+    </footer>
+  );
+}

@@ -1,0 +1,141 @@
+.demo {
+  padding: 28px 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+@media (min-width: 640px) {
+  .demo {
+    padding: 32px 36px 32px;
+  }
+}
+
+/* The ring takes the accent color while the user is holding the key. */
+.cc-card.demo--listening {
+  --cc-ring: var(--cc-accent);
+}
+
+.demo__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.demo__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--ff-mono);
+  font-size: 12px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text);
+}
+
+.demo__dot {
+  width: 8px;
+  height: 8px;
+  background: var(--subtle);
+}
+
+.demo__status[data-status='listening'] .demo__dot {
+  background: var(--brand-blue);
+}
+
+.demo__status[data-status='transcribing'] .demo__dot {
+  background: var(--accent-text);
+}
+
+.demo__meta {
+  font-family: var(--ff-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.demo__stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.demo__pill-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 48px;
+}
+
+.demo__pill {
+  height: 48px;
+  width: auto;
+}
+
+.demo__idle {
+  font-family: var(--ff-mono);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.demo__output {
+  min-height: 7.5em;
+  padding: 16px 0;
+  border-block: 1px solid var(--line);
+  font-size: 17px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 640px) {
+  .demo__output {
+    min-height: 5.5em;
+    font-size: 19px;
+  }
+}
+
+/* Static on purpose: no blinking loop. */
+.demo__caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.1em;
+  margin-left: 2px;
+  vertical-align: text-bottom;
+  background: var(--accent-text);
+}
+
+.demo__controls {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 16px;
+}
+
+@media (min-width: 560px) {
+  .demo__controls {
+    flex-direction: row;
+    align-items: center;
+  }
+}
+
+.demo__hold {
+  min-width: 250px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.demo__or {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--muted);
+}
