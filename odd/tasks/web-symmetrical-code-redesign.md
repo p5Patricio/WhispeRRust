@@ -28,8 +28,8 @@ Mode: off (source: no project/session TDD config for `web/`; no test runner in `
 
 ## Tasks
 
-- [ ] T1 — Rebuild the landing page on the Symmetrical Code design system (tokens, fonts, Button/CutCard/SectionHeading/SymmetryBackdrop, theme toggle, all sections, Symmetrical Code attribution, copy voice). Route: delegated direct (writer trigger: 2+ non-trivial files — App.tsx, index.css, index.html).
-- [ ] T2 — Rebuild `docs/` and verify in the browser (dark, light, mobile). Route: inline (build + preview).
+- [x] T1 — Rebuild the landing page on the Symmetrical Code design system (tokens, fonts, Button/CutCard/SectionHeading/SymmetryBackdrop, theme toggle, all sections, Symmetrical Code attribution, copy voice). Route: delegated direct (writer trigger: 2+ non-trivial files — App.tsx, index.css, index.html).
+- [x] T2 — Rebuild `docs/` and verify in the browser (dark, light, mobile). Route: inline (build + preview).
 
 ## Acceptance criteria
 
@@ -42,6 +42,11 @@ Mode: off (source: no project/session TDD config for `web/`; no test runner in `
 
 - Branch `feat/web-symmetrical-code-design` created from `main` (d84f034).
 
+- T1 done by delegated writer: SC tokens/fonts/components, sections split under `web/src/components/`, waveform motif, SC credit (navbar, "Hecho por" section, footer, meta author), copy to "tú", unverifiable metrics removed.
+- T2 done inline: parent fixed navbar overlap at 1024–1199px (desktop links now from 1200px), rebuilt `docs/`, reviewed light theme full page in the browser.
+- Evidence: commit 351d2eb `feat(web): redesign landing page with the Symmetrical Code design system`. `pnpm build`: pass. `pnpm lint`: pass, no warnings. Grep checks for Apple tokens/Google Fonts/voseo: empty.
+- Review: assessed medium, `review_due: slice_budget_reached` (4,294 changed lines incl. built `docs/`). Consent pending with the user.
+
 ## Next step
 
-T1 writer delegation.
+User decides review consent; then push/PR (user's decision, chain strategy question if splitting).
