@@ -1,0 +1,46 @@
+.facts {
+  border-top: 1px solid var(--line);
+  padding-block: 40px;
+}
+
+/* 1px gaps over a --line background draw the hairline grid. */
+.facts__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  background: var(--line);
+}
+
+@media (min-width: 560px) {
+  .facts__grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1024px) {
+  .facts__grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.facts__item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 24px 20px;
+  background: var(--bg);
+}
+
+.facts__value {
+  font-size: clamp(22px, 3vw, 28px);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.facts__note {
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--muted);
+}

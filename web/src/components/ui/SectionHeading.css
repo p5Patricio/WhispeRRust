@@ -1,0 +1,73 @@
+/* Section title treatment — Syne ExtraBold (800, Syne's max), tight tracking
+   and leading, no uppercase. Two sizes: `xl` and `lg` (default).
+
+   The wrapper is a container so long words can never overflow a narrow
+   column: font-size is capped by container inline-size units on top of the
+   viewport clamp, with overflow-wrap as a last-resort fallback. */
+
+.sh-wrap {
+  /* `container-type: inline-size` removes intrinsic inline sizing, so the
+     wrapper needs an explicit width or it collapses to 0 in flex/grid. */
+  container-type: inline-size;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sh-wrap--left {
+  align-items: flex-start;
+  text-align: left;
+}
+
+.sh-wrap--center {
+  align-items: center;
+  text-align: center;
+}
+
+.sh-eyebrow {
+  font-family: var(--ff-mono);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.14em;
+  color: var(--muted);
+}
+
+@media (min-width: 640px) {
+  .sh-eyebrow {
+    font-size: 12px;
+  }
+}
+
+.sh-title {
+  font-family: var(--ff-display);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.08;
+  color: var(--text);
+  text-wrap: balance;
+  overflow-wrap: break-word;
+}
+
+.sh-title--xl {
+  font-size: clamp(36px, 6vw, 72px);
+  font-size: min(clamp(36px, 6vw, 72px), calc(100cqi / 10.6));
+}
+
+.sh-title--lg {
+  font-size: clamp(28px, 4.5vw, 52px);
+  font-size: min(clamp(28px, 4.5vw, 52px), calc(100cqi / 11));
+}
+
+.sh-description {
+  max-width: 60ch;
+  font-size: 16px;
+  line-height: 1.625;
+  color: var(--muted);
+}
+
+@media (min-width: 640px) {
+  .sh-description {
+    font-size: 18px;
+  }
+}

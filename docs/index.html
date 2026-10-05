@@ -1,21 +1,21 @@
 <!doctype html>
-<html lang="es">
+<html lang="es" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <!-- La barra del navegador acompaña a la navegación negra de la página. -->
-    <meta name="theme-color" content="#000000" />
+    <meta name="theme-color" content="#05070b" />
+    <meta name="color-scheme" content="dark light" />
     <title>WhisperKey — Dictado por voz local, sin nube y bilingüe</title>
-    <meta name="description" content="Convierte tu voz en texto en tiempo real con OpenAI Whisper corriendo localmente en tu GPU o CPU. 100% offline, privado, rápido y optimizado para Spanglish técnico." />
+    <meta name="description" content="Convierte tu voz en texto con OpenAI Whisper corriendo localmente en tu GPU o CPU. Sin conexión, privado y optimizado para Spanglish técnico." />
     <meta name="keywords" content="Whisper, OpenAI, speech-to-text, dictado por voz, whisper.cpp, transcripción local, offline, GPU, CUDA, Spanglish" />
-    <meta name="author" content="p5Patricio" />
+    <meta name="author" content="Symmetrical Code" />
 
     <link rel="canonical" href="https://whisperkey.symmetricalcode.com/" />
 
     <!-- Open Graph -->
     <meta property="og:type" content="website" />
     <meta property="og:title" content="WhisperKey — Dictado por voz local en tu máquina" />
-    <meta property="og:description" content="Convierte tu voz en texto en tiempo real con Whisper local. Sin nube, sin suscripciones, 100% privado." />
+    <meta property="og:description" content="Convierte tu voz en texto con Whisper local. Sin nube, sin suscripciones y privado." />
     <meta property="og:image" content="https://whisperkey.symmetricalcode.com/assets/logo.png" />
     <meta property="og:url" content="https://whisperkey.symmetricalcode.com/" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -29,7 +29,7 @@
       "url": "https://whisperkey.symmetricalcode.com/",
       "applicationCategory": "UtilitiesApplication",
       "operatingSystem": "Windows, Linux, macOS",
-      "description": "Herramienta de dictado por voz local en tiempo real impulsada por whisper.cpp y OpenAI Whisper. 100% offline, privada y optimizada para Spanglish técnico.",
+      "description": "Herramienta de dictado por voz local en tiempo real impulsada por whisper.cpp y OpenAI Whisper. Funciona sin conexión, es privada y está optimizada para Spanglish técnico.",
       "offers": {
         "@type": "Offer",
         "price": "0",
@@ -44,16 +44,26 @@
     </script>
 
     <link rel="icon" type="image/png" href="assets/icons/tray_ready.png" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <!-- Inter sólo como sustituto: en Apple el stack del sistema resuelve a SF Pro
-         y esta hoja ni se usa. Se carga acá, no con @import en el CSS, que bloquea
-         el renderizado hasta que termina de descargarse. -->
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap" rel="stylesheet" />
-    <script type="module" crossorigin src="./assets/index-DFoG7ao4.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-DibxOX9I.css">
+
+    <!-- Applies the saved theme before first paint so there is no flash. Mirrors src/theme.ts. -->
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('sc-theme');
+          if (saved === 'light') {
+            var root = document.documentElement;
+            root.classList.remove('dark');
+            root.classList.add('light');
+            var meta = document.querySelector('meta[name="theme-color"]');
+            if (meta) meta.setAttribute('content', '#f5f7fa');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="./assets/index-Cd0tEh-B.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-DREp27WJ.css">
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root"></div>
   </body>
 </html>

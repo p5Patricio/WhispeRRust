@@ -1,0 +1,77 @@
+.faq {
+  max-width: 48rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.faq__item {
+  border-top: 1px solid var(--line);
+}
+
+.faq__heading {
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+.faq__button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  padding: 22px 0;
+  text-align: left;
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 1.4;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.faq__button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.faq__icon {
+  flex: none;
+  color: var(--accent-text);
+  transition: transform 0.2s ease;
+}
+
+.faq__item--open .faq__icon {
+  transform: rotate(45deg);
+}
+
+/* Height animates through grid rows; visibility keeps collapsed text out of the a11y tree. */
+.faq__panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  transition: grid-template-rows 0.25s ease, visibility 0.25s;
+}
+
+.faq__item--open .faq__panel {
+  grid-template-rows: 1fr;
+  visibility: visible;
+}
+
+.faq__panel-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.faq__panel-inner p {
+  max-width: 60ch;
+  padding-bottom: 24px;
+  font-size: 16px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .faq__icon,
+  .faq__panel {
+    transition: none;
+  }
+}

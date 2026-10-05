@@ -1,0 +1,19 @@
+.closing__actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 20px;
+  margin-top: 40px;
+}
+
+@media (min-width: 560px) {
+  .closing__actions {
+    flex-direction: row;
+    align-items: center;
+    gap: 24px;
+  }
+}
+
+.closing__meta {
+  letter-spacing: 0.08em;
+}
