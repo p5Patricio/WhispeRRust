@@ -1,0 +1,6 @@
+[env]
+LIBCLANG_PATH = "C:\\Program Files\\LLVM\\bin"
+CUDA_PATH = "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
+CUDA_PATH_V12_9 = "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
+CMAKE_CUDA_ARCHITECTURES = "89"
+CMAKE = "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe"

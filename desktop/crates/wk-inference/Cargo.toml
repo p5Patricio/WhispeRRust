@@ -8,3 +8,7 @@ name = "wk-inference"
 path = "src/main.rs"
 
 [dependencies]
+hound = "3.5"
+log = "0.4"
+whisper-rs = { version = "0.16", features = ["cuda", "log_backend"] }
+wk-protocol = { path = "../wk-protocol" }
