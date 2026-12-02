@@ -1,0 +1,515 @@
+//! Sidecar process lifecycle manager, S6 NDJSON reader thread, and crash recovery.
+
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use thiserror::Error;
+use wk_protocol::{encode_samples, read_message, write_message, ProtocolError, Request, Response};
+
+use crate::job::JobObject;
+use crate::resolver::{resolve_model_path, resolve_sidecar_path};
+use crate::state::{EngineState, EngineStateMachine, EngineStatus, TranscriptEvent, TransitionAction};
+
+/// Errors returned by `SidecarManager` operations.
+#[derive(Debug, Error)]
+pub enum SidecarError {
+    #[error("inference binary not found in any expected location: {searched:?}")]
+    BinaryNotFound { searched: Vec<PathBuf> },
+    #[error("no Whisper model found at {primary} or {fallback}")]
+    ModelNotFound {
+        primary: PathBuf,
+        fallback: PathBuf,
+    },
+    #[error("failed to spawn inference sidecar: {0}")]
+    SpawnFailed(std::io::Error),
+    #[error("failed to bind sidecar to Win32 Job Object: {0}")]
+    JobObjectFailed(std::io::Error),
+    #[error("sidecar protocol error: {0}")]
+    Protocol(#[from] ProtocolError),
+    #[error("sidecar I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("sidecar is not ready to accept transcription requests")]
+    NotReady,
+}
+
+/// Sink for forwarding sidecar status updates, transcripts, and stderr logs to the host app.
+pub trait EventSink: Send + Sync + 'static {
+    fn emit_status(&self, status: EngineStatus);
+    fn emit_transcript(&self, event: TranscriptEvent);
+    fn log_stderr(&self, line: &str);
+}
+
+/// Configuration overrides for `SidecarManager` (primarily used by integration tests).
+#[derive(Debug, Clone, Default)]
+pub struct SidecarConfig {
+    pub binary_path: Option<PathBuf>,
+    pub extra_args: Vec<String>,
+    pub model_path: Option<PathBuf>,
+}
+
+struct ActiveProcess {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    job: JobObject,
+    reader_handle: Option<JoinHandle<()>>,
+    stderr_handle: Option<JoinHandle<()>>,
+}
+
+struct ManagerState {
+    sm: EngineStateMachine,
+    active: Option<ActiveProcess>,
+    generation: u64,
+}
+
+pub(crate) struct SidecarInner {
+    sink: Arc<dyn EventSink>,
+    config: SidecarConfig,
+    state: Mutex<ManagerState>,
+}
+
+/// Owns and supervises the `wk-inference` sidecar process and its IPC threads.
+pub struct SidecarManager {
+    inner: Arc<SidecarInner>,
+}
+
+impl SidecarManager {
+    /// Creates a `SidecarManager` with default production path resolution.
+    pub fn new(sink: Arc<dyn EventSink>) -> Self {
+        Self::with_config(sink, SidecarConfig::default())
+    }
+
+    /// Creates a `SidecarManager` with explicit configuration overrides.
+    pub fn with_config(sink: Arc<dyn EventSink>, config: SidecarConfig) -> Self {
+        Self {
+            inner: Arc::new(SidecarInner {
+                sink,
+                config,
+                state: Mutex::new(ManagerState {
+                    sm: EngineStateMachine::new(),
+                    active: None,
+                    generation: 0,
+                }),
+            }),
+        }
+    }
+
+    /// Returns a snapshot of the current engine status.
+    pub fn status(&self) -> EngineStatus {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .expect("sidecar state mutex poisoned");
+        guard.sm.status_payload()
+    }
+
+    /// Spawns the sidecar if needed and sends the S6 `load` command.
+    pub fn engine_load(&self) -> Result<(), SidecarError> {
+        Self::engine_load_inner(&self.inner)
+    }
+
+    /// Kills the sidecar process, waits for full exit, and emits `stopped` so 100% of VRAM is freed.
+    pub fn game_mode_on(&self) -> Result<(), SidecarError> {
+        Self::game_mode_on_inner(&self.inner)
+    }
+
+    /// Disables Game Mode by spawning the sidecar and loading the model if not already ready.
+    pub fn game_mode_off(&self) -> Result<(), SidecarError> {
+        Self::game_mode_off_inner(&self.inner)
+    }
+
+    /// Sends a `Request::Transcribe` frame to the active sidecar process.
+    pub fn transcribe_chunk(
+        &self,
+        id: u64,
+        samples: &[f32],
+        sample_rate: u32,
+        is_final: bool,
+    ) -> Result<(), SidecarError> {
+        let req = Request::Transcribe {
+            id,
+            sample_rate,
+            samples_f32le_b64: encode_samples(samples),
+            is_final,
+        };
+
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .expect("sidecar state mutex poisoned");
+        if !matches!(guard.sm.state(), EngineState::Ready) {
+            return Err(SidecarError::NotReady);
+        }
+        let Some(proc) = guard.active.as_mut() else {
+            return Err(SidecarError::NotReady);
+        };
+        let Some(stdin) = proc.stdin.as_mut() else {
+            return Err(SidecarError::NotReady);
+        };
+        write_message(stdin, &req)?;
+        Ok(())
+    }
+
+    /// Returns the OS PID of the currently tracked child process, if any.
+    pub fn child_pid(&self) -> Option<u32> {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .expect("sidecar state mutex poisoned");
+        guard.active.as_ref().map(|proc| proc.child.id())
+    }
+
+    /// Runs `engine_load` on Tauri's blocking thread pool so the WebView thread stays responsive.
+    pub async fn engine_load_async(&self) -> Result<(), String> {
+        let inner = Arc::clone(&self.inner);
+        tauri::async_runtime::spawn_blocking(move || Self::engine_load_inner(&inner))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    /// Runs `game_mode_on` on Tauri's blocking thread pool so the WebView thread stays responsive.
+    pub async fn game_mode_on_async(&self) -> Result<(), String> {
+        let inner = Arc::clone(&self.inner);
+        tauri::async_runtime::spawn_blocking(move || Self::game_mode_on_inner(&inner))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    /// Runs `game_mode_off` on Tauri's blocking thread pool so the WebView thread stays responsive.
+    pub async fn game_mode_off_async(&self) -> Result<(), String> {
+        let inner = Arc::clone(&self.inner);
+        tauri::async_runtime::spawn_blocking(move || Self::game_mode_off_inner(&inner))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    fn engine_load_inner(inner: &Arc<SidecarInner>) -> Result<(), SidecarError> {
+        let (action, generation, status) = {
+            let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            let action = guard.sm.request_load();
+            if action == TransitionAction::SpawnAndLoad {
+                guard.generation = guard.generation.wrapping_add(1);
+            }
+            (action, guard.generation, guard.sm.status_payload())
+        };
+
+        if action != TransitionAction::SpawnAndLoad {
+            return Ok(());
+        }
+
+        inner.sink.emit_status(status);
+        Self::spawn_and_load(inner, generation)
+    }
+
+    fn game_mode_on_inner(inner: &Arc<SidecarInner>) -> Result<(), SidecarError> {
+        let (proc, status) = {
+            let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            guard.sm.game_mode_on();
+            guard.generation = guard.generation.wrapping_add(1);
+            (guard.active.take(), guard.sm.status_payload())
+        };
+
+        if let Some(mut proc) = proc {
+            drop(proc.stdin.take());
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
+            drop(proc.job);
+            if let Some(handle) = proc.reader_handle.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = proc.stderr_handle.take() {
+                let _ = handle.join();
+            }
+        }
+
+        inner.sink.emit_status(status);
+        Ok(())
+    }
+
+    fn game_mode_off_inner(inner: &Arc<SidecarInner>) -> Result<(), SidecarError> {
+        Self::engine_load_inner(inner)
+    }
+
+    fn spawn_and_load(inner: &Arc<SidecarInner>, my_gen: u64) -> Result<(), SidecarError> {
+        let outcome = Self::try_spawn_and_send_load(inner, my_gen);
+        if let Err(ref err) = outcome {
+            Self::record_spawn_error(inner, my_gen, err.to_string());
+        }
+        outcome
+    }
+
+    fn try_spawn_and_send_load(
+        inner: &Arc<SidecarInner>,
+        my_gen: u64,
+    ) -> Result<(), SidecarError> {
+        let bin_path = match &inner.config.binary_path {
+            Some(path) => path.clone(),
+            None => resolve_sidecar_path().map_err(|searched| SidecarError::BinaryNotFound { searched })?,
+        };
+
+        let model_path = match &inner.config.model_path {
+            Some(path) => path.clone(),
+            None => resolve_model_path()
+                .map_err(|(primary, fallback)| SidecarError::ModelNotFound { primary, fallback })?,
+        };
+
+        let job = JobObject::new_kill_on_close().map_err(SidecarError::JobObjectFailed)?;
+
+        let mut cmd = Command::new(&bin_path);
+        cmd.args(&inner.config.extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW.0);
+        }
+
+        let mut child = cmd.spawn().map_err(SidecarError::SpawnFailed)?;
+
+        if let Err(err) = job.assign_child(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SidecarError::JobObjectFailed(err));
+        }
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| SidecarError::Io(std::io::Error::other("missing child stdin")))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| SidecarError::Io(std::io::Error::other("missing child stdout")))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| SidecarError::Io(std::io::Error::other("missing child stderr")))?;
+
+        let load_req = Request::Load {
+            model_path: model_path.to_string_lossy().into_owned(),
+            language: Some("auto".to_string()),
+            initial_prompt: Some(String::new()),
+        };
+
+        if let Err(err) = write_message(&mut stdin, &load_req) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SidecarError::Protocol(err));
+        }
+
+        let stderr_handle = Self::spawn_stderr_thread(Arc::clone(inner), stderr);
+
+        let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+        if guard.generation != my_gen {
+            drop(guard);
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job);
+            let _ = stderr_handle.join();
+            return Ok(());
+        }
+
+        let reader_handle = Self::spawn_reader_thread(Arc::clone(inner), my_gen, stdout);
+        guard.active = Some(ActiveProcess {
+            child,
+            stdin: Some(stdin),
+            job,
+            reader_handle: Some(reader_handle),
+            stderr_handle: Some(stderr_handle),
+        });
+
+        Ok(())
+    }
+
+    fn record_spawn_error(inner: &Arc<SidecarInner>, my_gen: u64, message: String) {
+        let emit = {
+            let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            if guard.generation != my_gen {
+                return;
+            }
+            guard.sm.on_spawn_error(message);
+            guard.sm.status_payload()
+        };
+        inner.sink.emit_status(emit);
+    }
+
+    fn spawn_stderr_thread(inner: Arc<SidecarInner>, stderr: ChildStderr) -> JoinHandle<()> {
+        std::thread::Builder::new()
+            .name("wk-sidecar-stderr".to_string())
+            .spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines() {
+                    match line {
+                        Ok(text) => inner.sink.log_stderr(&text),
+                        Err(_) => break,
+                    }
+                }
+            })
+            .expect("failed to spawn sidecar stderr thread")
+    }
+
+    fn spawn_reader_thread(
+        inner: Arc<SidecarInner>,
+        my_gen: u64,
+        stdout: ChildStdout,
+    ) -> JoinHandle<()> {
+        std::thread::Builder::new()
+            .name("wk-sidecar-reader".to_string())
+            .spawn(move || Self::reader_loop(inner, my_gen, stdout))
+            .expect("failed to spawn sidecar reader thread")
+    }
+
+    fn reader_loop(inner: Arc<SidecarInner>, my_gen: u64, stdout: ChildStdout) {
+        let mut reader = BufReader::new(stdout);
+        let mut exit_reason: Option<String> = None;
+
+        loop {
+            match read_message::<_, Response>(&mut reader) {
+                Ok(Some(Response::Ready { gpu, model, .. })) => {
+                    let emit = {
+                        let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+                        if guard.generation != my_gen {
+                            return;
+                        }
+                        if guard.sm.on_ready(model, gpu) == TransitionAction::EmitStatus {
+                            Some(guard.sm.status_payload())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(status) = emit {
+                        inner.sink.emit_status(status);
+                    }
+                }
+                Ok(Some(Response::Transcript {
+                    id,
+                    text,
+                    inference_ms,
+                })) => {
+                    {
+                        let guard = inner.state.lock().expect("sidecar state mutex poisoned");
+                        if guard.generation != my_gen {
+                            return;
+                        }
+                    }
+                    inner.sink.emit_transcript(TranscriptEvent {
+                        id,
+                        text,
+                        inference_ms,
+                    });
+                }
+                Ok(Some(Response::Error { id, message })) => {
+                    let emit = {
+                        let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+                        if guard.generation != my_gen {
+                            return;
+                        }
+                        if guard.sm.on_protocol_error(id, message) == TransitionAction::EmitStatus {
+                            Some(guard.sm.status_payload())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(status) = emit {
+                        inner.sink.emit_status(status);
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    exit_reason = Some(format!("sidecar protocol read error: {err}"));
+                    break;
+                }
+            }
+        }
+
+        let proc = {
+            let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            if guard.generation != my_gen {
+                return;
+            }
+            guard.active.take()
+        };
+
+        let waited_status = if let Some(mut proc) = proc {
+            drop(proc.stdin.take());
+            let wait_res = proc.child.wait();
+            drop(proc.job);
+            // Drop our own JoinHandle rather than joining self from inside this thread.
+            drop(proc.reader_handle.take());
+            if let Some(handle) = proc.stderr_handle.take() {
+                let _ = handle.join();
+            }
+            Some(wait_res)
+        } else {
+            None
+        };
+
+        let reason = match exit_reason {
+            Some(err) => err,
+            None => match waited_status {
+                Some(Ok(status)) => format!("sidecar exited unexpectedly ({status})"),
+                Some(Err(err)) => format!("sidecar exited unexpectedly ({err})"),
+                None => "sidecar exited unexpectedly".to_string(),
+            },
+        };
+
+        let (action, next_gen, status) = {
+            let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            if guard.generation != my_gen {
+                return;
+            }
+            let action = guard.sm.on_unexpected_exit(Instant::now(), reason);
+            if action == TransitionAction::Restart {
+                guard.generation = guard.generation.wrapping_add(1);
+            }
+            (action, guard.generation, guard.sm.status_payload())
+        };
+
+        match action {
+            TransitionAction::Restart => {
+                inner.sink.emit_status(status);
+                let _ = Self::spawn_and_load(&inner, next_gen);
+            }
+            TransitionAction::EmitStatus => {
+                inner.sink.emit_status(status);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for SidecarManager {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.state.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            if let Some(mut proc) = guard.active.take() {
+                drop(guard);
+                // Drop JobObject first without calling child.kill() so JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE terminates the child.
+                drop(proc.job);
+                drop(proc.stdin.take());
+                let _ = proc.child.wait();
+                if let Some(handle) = proc.reader_handle.take() {
+                    let _ = handle.join();
+                }
+                if let Some(handle) = proc.stderr_handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+}

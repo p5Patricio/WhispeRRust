@@ -1,0 +1,68 @@
+//! Minimal fake inference sidecar used by integration tests.
+
+use std::io::{self, BufRead, Write};
+use std::thread;
+use std::time::Duration;
+
+fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\":");
+    let start = line.find(&needle)? + needle.len();
+    let rest = line[start..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn main() {
+    let mode = std::env::args()
+        .find_map(|arg| arg.strip_prefix("--mode=").map(str::to_string))
+        .unwrap_or_else(|| "normal".to_string());
+
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    if mode == "slow-load" {
+        eprintln!("fake_sidecar slow-load started");
+        thread::sleep(Duration::from_secs(60));
+        return;
+    }
+
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+
+        if line.contains("\"type\":\"load\"") {
+            if mode == "crash" {
+                eprintln!("fake_sidecar simulated crash on load");
+                std::process::exit(42);
+            }
+
+            let model = if mode == "hang" {
+                "hang-model"
+            } else {
+                "fake-model"
+            };
+            let _ = writeln!(
+                stdout,
+                "{{\"type\":\"ready\",\"gpu\":true,\"model\":\"{model}\",\"load_ms\":1}}"
+            );
+            let _ = stdout.flush();
+            eprintln!("fake_sidecar ready in mode={mode}");
+
+            if mode == "hang" {
+                // Sleep ignoring stdin EOF so only OS kill or Job Object close can stop it.
+                thread::sleep(Duration::from_secs(60));
+                return;
+            }
+        } else if line.contains("\"type\":\"transcribe\"") {
+            let id = extract_u64_field(&line, "id").unwrap_or(0);
+            let _ = writeln!(
+                stdout,
+                "{{\"type\":\"transcript\",\"id\":{id},\"text\":\"hello from fake\",\"inference_ms\":2}}"
+            );
+            let _ = stdout.flush();
+        } else if line.contains("\"type\":\"shutdown\"") {
+            break;
+        }
+    }
+}

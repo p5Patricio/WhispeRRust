@@ -1,0 +1,452 @@
+//! Pure engine lifecycle state machine with zero I/O or OS dependencies.
+
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+/// Default time window within which a second unexpected exit transitions to `Error`.
+pub const DEFAULT_RESTART_WINDOW: Duration = Duration::from_secs(60);
+
+/// Internal lifecycle state of the inference sidecar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineState {
+    Stopped,
+    Loading,
+    Ready,
+    Error(String),
+}
+
+/// Serializable payload emitted via the `engine-status` event and returned by `engine_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EngineStatus {
+    pub state: String,
+    pub model: Option<String>,
+    pub gpu: Option<bool>,
+    pub message: Option<String>,
+}
+
+/// Serializable payload emitted via the `transcript` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TranscriptEvent {
+    pub id: u64,
+    pub text: String,
+    pub inference_ms: u64,
+}
+
+/// Side effect requested by a state machine transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransitionAction {
+    NoOp,
+    SpawnAndLoad,
+    StopSidecar,
+    Restart,
+    EmitStatus,
+}
+
+/// Pure state machine managing sidecar lifecycle transitions and crash-restart policy.
+#[derive(Debug)]
+pub struct EngineStateMachine {
+    state: EngineState,
+    model: Option<String>,
+    gpu: Option<bool>,
+    last_crash_at: Option<Instant>,
+    restart_window: Duration,
+}
+
+impl Default for EngineStateMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineStateMachine {
+    /// Creates a new state machine in the `Stopped` state.
+    pub fn new() -> Self {
+        Self {
+            state: EngineState::Stopped,
+            model: None,
+            gpu: None,
+            last_crash_at: None,
+            restart_window: DEFAULT_RESTART_WINDOW,
+        }
+    }
+
+    /// Returns a reference to the current engine state.
+    pub fn state(&self) -> &EngineState {
+        &self.state
+    }
+
+    /// Builds the serializable `EngineStatus` payload representing the current state.
+    pub fn status_payload(&self) -> EngineStatus {
+        match &self.state {
+            EngineState::Stopped => EngineStatus {
+                state: "stopped".to_string(),
+                model: None,
+                gpu: None,
+                message: None,
+            },
+            EngineState::Loading => EngineStatus {
+                state: "loading".to_string(),
+                model: None,
+                gpu: None,
+                message: None,
+            },
+            EngineState::Ready => EngineStatus {
+                state: "ready".to_string(),
+                model: self.model.clone(),
+                gpu: self.gpu,
+                message: None,
+            },
+            EngineState::Error(message) => EngineStatus {
+                state: "error".to_string(),
+                model: None,
+                gpu: None,
+                message: Some(message.clone()),
+            },
+        }
+    }
+
+    /// Requests spawning and loading the inference engine (used by `engine_load` and `game_mode_off`).
+    pub fn request_load(&mut self) -> TransitionAction {
+        match self.state {
+            EngineState::Stopped | EngineState::Error(_) => {
+                self.state = EngineState::Loading;
+                self.model = None;
+                self.gpu = None;
+                self.last_crash_at = None;
+                TransitionAction::SpawnAndLoad
+            }
+            EngineState::Loading | EngineState::Ready => TransitionAction::NoOp,
+        }
+    }
+
+    /// Handles a `Response::Ready` message from the sidecar.
+    pub fn on_ready(&mut self, model: String, gpu: bool) -> TransitionAction {
+        match self.state {
+            EngineState::Loading => {
+                self.state = EngineState::Ready;
+                self.model = Some(model);
+                self.gpu = Some(gpu);
+                TransitionAction::EmitStatus
+            }
+            EngineState::Stopped | EngineState::Ready | EngineState::Error(_) => {
+                TransitionAction::NoOp
+            }
+        }
+    }
+
+    /// Handles a `Response::Error` message from the sidecar.
+    pub fn on_protocol_error(&mut self, id: Option<u64>, message: String) -> TransitionAction {
+        match self.state {
+            EngineState::Stopped => TransitionAction::NoOp,
+            EngineState::Ready if id.is_some() => TransitionAction::NoOp,
+            EngineState::Loading | EngineState::Ready | EngineState::Error(_) => {
+                self.state = EngineState::Error(message);
+                self.model = None;
+                self.gpu = None;
+                TransitionAction::EmitStatus
+            }
+        }
+    }
+
+    /// Transitions the engine to `Stopped` and requests killing the sidecar.
+    pub fn game_mode_on(&mut self) -> TransitionAction {
+        self.state = EngineState::Stopped;
+        self.model = None;
+        self.gpu = None;
+        self.last_crash_at = None;
+        TransitionAction::StopSidecar
+    }
+
+    /// Handles an unexpected exit of an active sidecar process at `now`.
+    pub fn on_unexpected_exit(&mut self, now: Instant, reason: String) -> TransitionAction {
+        match self.state {
+            EngineState::Stopped | EngineState::Error(_) => TransitionAction::NoOp,
+            EngineState::Loading | EngineState::Ready => {
+                self.model = None;
+                self.gpu = None;
+
+                let crashed_recently = self
+                    .last_crash_at
+                    .is_some_and(|prev| now.duration_since(prev) < self.restart_window);
+
+                if crashed_recently {
+                    self.state = EngineState::Error(reason);
+                    TransitionAction::EmitStatus
+                } else {
+                    self.last_crash_at = Some(now);
+                    self.state = EngineState::Loading;
+                    TransitionAction::Restart
+                }
+            }
+        }
+    }
+
+    /// Handles an unrecoverable spawn or I/O failure.
+    pub fn on_spawn_error(&mut self, message: String) -> TransitionAction {
+        self.model = None;
+        self.gpu = None;
+        self.state = EngineState::Error(message);
+        TransitionAction::EmitStatus
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_state_is_stopped() {
+        let sm = EngineStateMachine::new();
+        assert_eq!(sm.state(), &EngineState::Stopped);
+        assert_eq!(
+            sm.status_payload(),
+            EngineStatus {
+                state: "stopped".to_string(),
+                model: None,
+                gpu: None,
+                message: None,
+            }
+        );
+    }
+
+    #[test]
+    fn stopped_request_load_transitions_to_loading_and_spawns() {
+        let mut sm = EngineStateMachine::new();
+        assert_eq!(sm.request_load(), TransitionAction::SpawnAndLoad);
+        assert_eq!(sm.state(), &EngineState::Loading);
+        assert_eq!(sm.status_payload().state, "loading");
+    }
+
+    #[test]
+    fn loading_request_load_is_noop() {
+        let mut sm = EngineStateMachine::new();
+        assert_eq!(sm.request_load(), TransitionAction::SpawnAndLoad);
+        assert_eq!(sm.request_load(), TransitionAction::NoOp);
+        assert_eq!(sm.state(), &EngineState::Loading);
+    }
+
+    #[test]
+    fn ready_request_load_or_game_mode_off_is_noop() {
+        let mut sm = EngineStateMachine::new();
+        assert_eq!(sm.request_load(), TransitionAction::SpawnAndLoad);
+        assert_eq!(
+            sm.on_ready("ggml-small.bin".to_string(), true),
+            TransitionAction::EmitStatus
+        );
+
+        assert_eq!(sm.request_load(), TransitionAction::NoOp);
+        assert_eq!(sm.state(), &EngineState::Ready);
+        assert_eq!(
+            sm.status_payload(),
+            EngineStatus {
+                state: "ready".to_string(),
+                model: Some("ggml-small.bin".to_string()),
+                gpu: Some(true),
+                message: None,
+            }
+        );
+    }
+
+    #[test]
+    fn loading_on_ready_transitions_to_ready_and_emits_status() {
+        let mut sm = EngineStateMachine::new();
+        sm.request_load();
+        let action = sm.on_ready("ggml-large-v3-turbo.bin".to_string(), true);
+        assert_eq!(action, TransitionAction::EmitStatus);
+        assert_eq!(sm.state(), &EngineState::Ready);
+        assert_eq!(
+            sm.status_payload(),
+            EngineStatus {
+                state: "ready".to_string(),
+                model: Some("ggml-large-v3-turbo.bin".to_string()),
+                gpu: Some(true),
+                message: None,
+            }
+        );
+    }
+
+    #[test]
+    fn game_mode_on_while_loading_transitions_to_stopped_and_stops_sidecar() {
+        let mut sm = EngineStateMachine::new();
+        sm.request_load();
+        assert_eq!(sm.state(), &EngineState::Loading);
+
+        let action = sm.game_mode_on();
+        assert_eq!(action, TransitionAction::StopSidecar);
+        assert_eq!(sm.state(), &EngineState::Stopped);
+        assert_eq!(
+            sm.status_payload(),
+            EngineStatus {
+                state: "stopped".to_string(),
+                model: None,
+                gpu: None,
+                message: None,
+            }
+        );
+    }
+
+    #[test]
+    fn game_mode_on_while_ready_clears_model_and_gpu_and_stops_sidecar() {
+        let mut sm = EngineStateMachine::new();
+        sm.request_load();
+        sm.on_ready("ggml-small.bin".to_string(), false);
+
+        let action = sm.game_mode_on();
+        assert_eq!(action, TransitionAction::StopSidecar);
+        assert_eq!(sm.state(), &EngineState::Stopped);
+        assert_eq!(
+            sm.status_payload(),
+            EngineStatus {
+                state: "stopped".to_string(),
+                model: None,
+                gpu: None,
+                message: None,
+            }
+        );
+    }
+
+    #[test]
+    fn game_mode_on_while_stopped_returns_stop_sidecar() {
+        let mut sm = EngineStateMachine::new();
+        assert_eq!(sm.game_mode_on(), TransitionAction::StopSidecar);
+        assert_eq!(sm.state(), &EngineState::Stopped);
+    }
+
+    #[test]
+    fn game_mode_on_while_error_clears_error_and_stops_sidecar() {
+        let mut sm = EngineStateMachine::new();
+        sm.request_load();
+        sm.on_spawn_error("boom".to_string());
+        assert_eq!(sm.state(), &EngineState::Error("boom".to_string()));
+
+        assert_eq!(sm.game_mode_on(), TransitionAction::StopSidecar);
+        assert_eq!(sm.state(), &EngineState::Stopped);
+        assert_eq!(sm.status_payload().message, None);
+    }
+
+    #[test]
+    fn error_request_load_clears_crash_history_and_spawns() {
+        let mut sm = EngineStateMachine::new();
+        let t0 = Instant::now();
+        sm.request_load();
+        assert_eq!(
+            sm.on_unexpected_exit(t0, "first crash".to_string()),
+            TransitionAction::Restart
+        );
+        assert_eq!(
+            sm.on_unexpected_exit(t0 + Duration::from_secs(5), "second crash".to_string()),
+            TransitionAction::EmitStatus
+        );
+        assert!(matches!(sm.state(), EngineState::Error(_)));
+
+        // Explicit reload resets crash history so a subsequent crash can restart once again.
+        assert_eq!(sm.request_load(), TransitionAction::SpawnAndLoad);
+        assert_eq!(sm.state(), &EngineState::Loading);
+        assert_eq!(
+            sm.on_unexpected_exit(t0 + Duration::from_secs(6), "after reload".to_string()),
+            TransitionAction::Restart
+        );
+    }
+
+    #[test]
+    fn protocol_error_without_id_while_loading_sets_error_state() {
+        let mut sm = EngineStateMachine::new();
+        sm.request_load();
+
+        let action = sm.on_protocol_error(None, "model file missing".to_string());
+        assert_eq!(action, TransitionAction::EmitStatus);
+        assert_eq!(
+            sm.state(),
+            &EngineState::Error("model file missing".to_string())
+        );
+        assert_eq!(sm.status_payload().state, "error");
+        assert_eq!(
+            sm.status_payload().message.as_deref(),
+            Some("model file missing")
+        );
+    }
+
+    #[test]
+    fn protocol_error_with_id_while_ready_keeps_ready_state() {
+        let mut sm = EngineStateMachine::new();
+        sm.request_load();
+        sm.on_ready("ggml-small.bin".to_string(), true);
+
+        let action = sm.on_protocol_error(Some(42), "bad chunk".to_string());
+        assert_eq!(action, TransitionAction::NoOp);
+        assert_eq!(sm.state(), &EngineState::Ready);
+    }
+
+    #[test]
+    fn protocol_error_without_id_while_ready_sets_error_state() {
+        let mut sm = EngineStateMachine::new();
+        sm.request_load();
+        sm.on_ready("ggml-small.bin".to_string(), true);
+
+        let action = sm.on_protocol_error(None, "fatal gpu failure".to_string());
+        assert_eq!(action, TransitionAction::EmitStatus);
+        assert_eq!(
+            sm.state(),
+            &EngineState::Error("fatal gpu failure".to_string())
+        );
+    }
+
+    #[test]
+    fn stopped_ignores_ready_and_unexpected_exit() {
+        let mut sm = EngineStateMachine::new();
+        assert_eq!(
+            sm.on_ready("m.bin".to_string(), true),
+            TransitionAction::NoOp
+        );
+        assert_eq!(sm.state(), &EngineState::Stopped);
+
+        assert_eq!(
+            sm.on_unexpected_exit(Instant::now(), "ignored".to_string()),
+            TransitionAction::NoOp
+        );
+        assert_eq!(sm.state(), &EngineState::Stopped);
+    }
+
+    #[test]
+    fn crash_restarts_once_then_second_crash_within_60s_sets_error() {
+        let mut sm = EngineStateMachine::new();
+        let t0 = Instant::now();
+
+        sm.request_load();
+        sm.on_ready("ggml-small.bin".to_string(), true);
+
+        let first = sm.on_unexpected_exit(t0, "exit code 1".to_string());
+        assert_eq!(first, TransitionAction::Restart);
+        assert_eq!(sm.state(), &EngineState::Loading);
+
+        let second = sm.on_unexpected_exit(t0 + Duration::from_secs(10), "exit code 2".to_string());
+        assert_eq!(second, TransitionAction::EmitStatus);
+        assert_eq!(
+            sm.state(),
+            &EngineState::Error("exit code 2".to_string())
+        );
+    }
+
+    #[test]
+    fn crash_after_60s_window_allows_restart_again() {
+        let mut sm = EngineStateMachine::new();
+        let t0 = Instant::now();
+
+        sm.request_load();
+        assert_eq!(
+            sm.on_unexpected_exit(t0, "crash 1".to_string()),
+            TransitionAction::Restart
+        );
+        assert_eq!(sm.state(), &EngineState::Loading);
+
+        assert_eq!(
+            sm.on_ready("ggml-small.bin".to_string(), true),
+            TransitionAction::EmitStatus
+        );
+
+        let second = sm.on_unexpected_exit(t0 + Duration::from_secs(60), "crash 2".to_string());
+        assert_eq!(second, TransitionAction::Restart);
+        assert_eq!(sm.state(), &EngineState::Loading);
+    }
+}
