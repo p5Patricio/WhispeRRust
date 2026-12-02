@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "pnpm build && pnpm stage:sidecar",
     "frontendDist": "../dist"
   },
   "app": {
@@ -27,7 +27,18 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
+    "externalBin": [
+      "binaries/wk-inference"
+    ],
+    "resources": {
+      "binaries/runtime/cudart64_12.dll": "cudart64_12.dll",
+      "binaries/runtime/cublas64_12.dll": "cublas64_12.dll",
+      "binaries/runtime/cublasLt64_12.dll": "cublasLt64_12.dll",
+      "binaries/runtime/msvcp140.dll": "msvcp140.dll",
+      "binaries/runtime/vcruntime140.dll": "vcruntime140.dll",
+      "binaries/runtime/vcruntime140_1.dll": "vcruntime140_1.dll"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
