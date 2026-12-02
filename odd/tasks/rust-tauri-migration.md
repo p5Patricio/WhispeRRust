@@ -38,11 +38,12 @@ Branch: `feat/rust-tauri-migration`. Delivery strategy: `ask-on-risk`. Writers: 
 
 | ID | Specs | Route | Status | Commit |
 |----|-------|-------|--------|--------|
-| T1 | S1, S2, S6 stubs | Antigravity agent 1 (sequential: everyone builds on it) | pending | — |
-| T2 | S3 | Antigravity agent 2 (parallel, owns `crates/wk-audio/**`) | pending | — |
-| T3 | S4, S6 | Antigravity agent 3 (parallel, owns `crates/wk-inference/**`, `crates/wk-protocol/**`) | pending | — |
-| T4 | S5 | Antigravity agent 4 (parallel, owns `src-tauri/**`) | pending | — |
-| T5 | integration | parent: wire audio → sidecar in `src-tauri`, `cargo check --workspace` | pending | — |
+| T1 | S1, S2, S6 stubs | Antigravity agent 1 (sequential: everyone builds on it) | done | e73e1af |
+| T2 | S3 | Antigravity agent 2 (parallel with T3, owns `crates/wk-audio/**`) | done | 3e869af |
+| T3 | S4, S6 | Antigravity agent 3 (parallel with T2, owns `crates/wk-inference/**`, `crates/wk-protocol/**`) | done | c461fb9 |
+| T4 | S5 | Antigravity agent 4 (after T3: needs wk-protocol types, owns `src-tauri/**`) | done | 8e47541 |
+| T5 | integration | Antigravity agent 5: wire audio → sidecar, hold-to-talk UI, real-GPU acceptance test | done | 807fd96 |
+| T6 | S7 | Phase 3 packaging (bundle sidecar + CUDA DLLs, NSIS) | pending | — |
 
 Route evidence: the user mandates external CLI writers (L1), now Antigravity with the Neon orchestrator (L4). T2–T4 have disjoint edit surfaces and are each multi-file units; T1 runs first because the others need its workspace.
 
@@ -52,3 +53,4 @@ Route evidence: the user mandates external CLI writers (L1), now Antigravity wit
 - **L2 (Phase 1):** Toolchain installed and validated: Rust 1.100.1 (MSVC), VS 2022 BuildTools 17.14, CUDA 12.9, LLVM 23.1.7. whisper-rs 0.15 + `cuda` builds and runs on sm_89. Gotchas recorded in S1. VRAM measurement with `ggml-small`: in-process drop left 247 MiB and 71 MiB above baseline in two runs; process exit returned to baseline.
 - **L3 (2026-12-02, user decision):** "Separate sidecar process" — inference runs in its own killable process.
 - **L4 (2026-12-02, user decision, verbatim):** "Descarta por completo el uso de OpenCode. Puedes utilizar Antigravity en la CLI ya que tiene modelos bastante buenos. De hecho, quiero que uses el Orquestador neón para las tareas de desarrollo de este proyecto." Resolved as model `gemini-pro-orchestrator-neon` in `agy` (OpenCode Go key had expired).
+- **L5 (2026-12-02, Phase 2 evidence):** Parent re-ran: `cargo test --workspace` green (wk-audio 8, wk-protocol 11, wk-inference 5, whisperkey-desktop 26 unit + 7 integration), `cargo clippy --workspace --all-targets -D warnings` clean, `pnpm build` green. Real-GPU acceptance (`ggml-small`, RTX 4060): load 667 ms, 5.7 s audio transcribed in 458 ms, Game Mode returns in 51 ms and VRAM drops 867 MiB back to exact baseline (2739 MiB), reload 635 ms. Not yet exercised: live microphone inside the running Tauri window. Known gaps: sidecar needs CUDA bin on PATH until S7 bundles the DLLs; linear resampler without anti-alias filter; `Box::leak` of the language code per `load`. RDD assess: high (process_boundary); user chose "Omitir esta vez", decline recorded for target sha256:52ecdafa….
