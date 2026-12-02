@@ -4,3 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+cpal = "0.15"
+crossbeam-channel = "0.5"
+crossbeam-queue = "0.3"
+thiserror = "2"
+tracing = "0.1"

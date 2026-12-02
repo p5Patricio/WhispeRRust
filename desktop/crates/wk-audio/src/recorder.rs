@@ -1,0 +1,411 @@
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+
+use crate::{
+    capture::{open_input_stream, CaptureStream},
+    chunker::{AudioChunk, AudioChunker, ChunkerConfig},
+    config::{AudioConfig, TARGET_SAMPLE_RATE},
+    error::{AudioError, Result},
+    resample::{downmix_to_mono, LinearResampler},
+    ring::DropOldestRingBuffer,
+};
+
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(1);
+const WORKER_IDLE_POLL: Duration = Duration::from_millis(5);
+const DRAIN_BATCH_LIMIT: usize = 512;
+
+enum WorkerCommand {
+    Start(Sender<Result<()>>),
+    Stop(Sender<Result<()>>),
+    Shutdown,
+}
+
+struct ActiveSession {
+    capture: CaptureStream,
+    ring: Arc<DropOldestRingBuffer>,
+    resampler: LinearResampler,
+    chunker: AudioChunker,
+    interleaved_buf: Vec<f32>,
+    mono_buf: Vec<f32>,
+    resampled_buf: Vec<f32>,
+    last_reported_drops: u64,
+    last_drop_log: Option<Instant>,
+    stream_errors: Arc<AtomicU64>,
+    last_reported_stream_errors: u64,
+}
+
+/// Microphone recorder capturing via `cpal`, resampling to 16 kHz mono,
+/// running RMS VAD + chunking on a dedicated worker thread, and emitting
+/// [`AudioChunk`] values on a [`crossbeam_channel::Receiver`].
+pub struct Recorder {
+    cmd_tx: Sender<WorkerCommand>,
+    worker_handle: Mutex<Option<JoinHandle<()>>>,
+    dropped_samples: Arc<AtomicU64>,
+    is_recording: Arc<AtomicBool>,
+    chunk_rx: Receiver<AudioChunk>,
+}
+
+impl Recorder {
+    /// Validates `config` and initializes the audio worker thread.
+    /// Does not open the microphone until [`Recorder::start`] is called.
+    pub fn new(config: AudioConfig) -> Result<Recorder> {
+        config.validate()?;
+
+        let dropped_samples = Arc::new(AtomicU64::new(0));
+        let is_recording = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (chunk_tx, chunk_rx) = crossbeam_channel::bounded(config.chunk_channel_capacity);
+
+        let dropped_worker = Arc::clone(&dropped_samples);
+        let recording_worker = Arc::clone(&is_recording);
+
+        let handle = thread::Builder::new()
+            .name("wk-audio-worker".to_string())
+            .spawn(move || {
+                run_worker(config, cmd_rx, chunk_tx, dropped_worker, recording_worker);
+            })
+            .map_err(|_| AudioError::WorkerUnavailable)?;
+
+        Ok(Self {
+            cmd_tx,
+            worker_handle: Mutex::new(Some(handle)),
+            dropped_samples,
+            is_recording,
+            chunk_rx,
+        })
+    }
+
+    /// Starts microphone capture and chunk emission.
+    pub fn start(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .send(WorkerCommand::Start(reply_tx))
+            .map_err(|_| AudioError::WorkerUnavailable)?;
+        reply_rx.recv().map_err(|_| AudioError::WorkerUnavailable)?
+    }
+
+    /// Stops microphone capture and flushes any remaining active speech as a final chunk.
+    pub fn stop(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .send(WorkerCommand::Stop(reply_tx))
+            .map_err(|_| AudioError::WorkerUnavailable)?;
+        reply_rx.recv().map_err(|_| AudioError::WorkerUnavailable)?
+    }
+
+    /// Returns a receiver handle for outgoing [`AudioChunk`] values.
+    pub fn chunks(&self) -> crossbeam_channel::Receiver<AudioChunk> {
+        self.chunk_rx.clone()
+    }
+
+    /// Returns the total number of individual samples dropped due to ring-buffer overflow.
+    pub fn dropped_samples(&self) -> u64 {
+        self.dropped_samples.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether capture is currently active.
+    pub fn is_recording(&self) -> bool {
+        self.is_recording.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
+        if let Ok(mut guard) = self.worker_handle.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+fn run_worker(
+    config: AudioConfig,
+    cmd_rx: Receiver<WorkerCommand>,
+    chunk_tx: Sender<AudioChunk>,
+    dropped_samples: Arc<AtomicU64>,
+    is_recording: Arc<AtomicBool>,
+) {
+    let mut active: Option<ActiveSession> = None;
+
+    loop {
+        if let Some(session) = active.as_mut() {
+            let drained = drain_ring_batch(session, &chunk_tx, DRAIN_BATCH_LIMIT);
+            report_session_warnings(session, false);
+
+            if drained > 0 {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    if !handle_command(
+                        cmd,
+                        &config,
+                        &mut active,
+                        &chunk_tx,
+                        &dropped_samples,
+                        &is_recording,
+                    ) {
+                        return;
+                    }
+                }
+            } else {
+                match cmd_rx.recv_timeout(WORKER_IDLE_POLL) {
+                    Ok(cmd) => {
+                        if !handle_command(
+                            cmd,
+                            &config,
+                            &mut active,
+                            &chunk_tx,
+                            &dropped_samples,
+                            &is_recording,
+                        ) {
+                            return;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        stop_session(&mut active, &chunk_tx, &is_recording);
+                        return;
+                    }
+                }
+            }
+        } else {
+            match cmd_rx.recv() {
+                Ok(cmd) => {
+                    if !handle_command(
+                        cmd,
+                        &config,
+                        &mut active,
+                        &chunk_tx,
+                        &dropped_samples,
+                        &is_recording,
+                    ) {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+fn handle_command(
+    cmd: WorkerCommand,
+    config: &AudioConfig,
+    active: &mut Option<ActiveSession>,
+    chunk_tx: &Sender<AudioChunk>,
+    dropped_samples: &Arc<AtomicU64>,
+    is_recording: &Arc<AtomicBool>,
+) -> bool {
+    match cmd {
+        WorkerCommand::Start(reply) => {
+            if active.is_some() {
+                let _ = reply.send(Ok(()));
+                return true;
+            }
+            let stream_errors = Arc::new(AtomicU64::new(0));
+            let res = open_input_stream(
+                config.device_name.as_deref(),
+                config.ring_buffer_ms,
+                Arc::clone(dropped_samples),
+                Arc::clone(&stream_errors),
+            );
+            match res {
+                Ok((capture, ring)) => {
+                    let resampler = LinearResampler::new(capture.sample_rate, TARGET_SAMPLE_RATE);
+                    let chunker = AudioChunker::new(ChunkerConfig::from(config));
+                    let baseline_drops = ring.dropped_samples();
+                    *active = Some(ActiveSession {
+                        capture,
+                        ring,
+                        resampler,
+                        chunker,
+                        interleaved_buf: Vec::with_capacity(4096),
+                        mono_buf: Vec::with_capacity(2048),
+                        resampled_buf: Vec::with_capacity(2048),
+                        last_reported_drops: baseline_drops,
+                        last_drop_log: None,
+                        stream_errors,
+                        last_reported_stream_errors: 0,
+                    });
+                    is_recording.store(true, Ordering::Release);
+                    let _ = reply.send(Ok(()));
+                }
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                }
+            }
+            true
+        }
+        WorkerCommand::Stop(reply) => {
+            stop_session(active, chunk_tx, is_recording);
+            let _ = reply.send(Ok(()));
+            true
+        }
+        WorkerCommand::Shutdown => {
+            stop_session(active, chunk_tx, is_recording);
+            false
+        }
+    }
+}
+
+fn stop_session(
+    active: &mut Option<ActiveSession>,
+    chunk_tx: &Sender<AudioChunk>,
+    is_recording: &Arc<AtomicBool>,
+) {
+    if let Some(mut session) = active.take() {
+        // Drop the cpal::Stream before draining remaining buffered frames.
+        let sample_rate = session.capture.sample_rate;
+        let channels = session.capture.channels;
+        drop(session.capture._stream);
+
+        while drain_ring_batch_with_params(
+            &session.ring,
+            channels,
+            &mut session.resampler,
+            &mut session.chunker,
+            &mut session.interleaved_buf,
+            &mut session.mono_buf,
+            &mut session.resampled_buf,
+            chunk_tx,
+            DRAIN_BATCH_LIMIT,
+        ) > 0
+        {}
+
+        if let Some(final_chunk) = session.chunker.flush_final() {
+            send_chunk(chunk_tx, final_chunk);
+        }
+
+        let remaining_drops = session.ring.dropped_samples();
+        if remaining_drops > session.last_reported_drops {
+            tracing::warn!(
+                total_dropped_samples = remaining_drops,
+                new_dropped_samples = remaining_drops - session.last_reported_drops,
+                sample_rate,
+                "audio ring buffer overflowed before stop"
+            );
+        }
+
+        let remaining_errors = session.stream_errors.load(Ordering::Relaxed);
+        if remaining_errors > session.last_reported_stream_errors {
+            tracing::warn!(
+                total_stream_errors = remaining_errors,
+                "cpal input stream reported callback errors"
+            );
+        }
+    }
+    is_recording.store(false, Ordering::Release);
+}
+
+fn drain_ring_batch(
+    session: &mut ActiveSession,
+    chunk_tx: &Sender<AudioChunk>,
+    limit: usize,
+) -> usize {
+    let channels = session.capture.channels;
+    drain_ring_batch_with_params(
+        &session.ring,
+        channels,
+        &mut session.resampler,
+        &mut session.chunker,
+        &mut session.interleaved_buf,
+        &mut session.mono_buf,
+        &mut session.resampled_buf,
+        chunk_tx,
+        limit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_ring_batch_with_params(
+    ring: &DropOldestRingBuffer,
+    stream_channels: usize,
+    resampler: &mut LinearResampler,
+    chunker: &mut AudioChunker,
+    interleaved_buf: &mut Vec<f32>,
+    mono_buf: &mut Vec<f32>,
+    resampled_buf: &mut Vec<f32>,
+    chunk_tx: &Sender<AudioChunk>,
+    limit: usize,
+) -> usize {
+    interleaved_buf.clear();
+    mono_buf.clear();
+    resampled_buf.clear();
+
+    let mut popped = 0usize;
+    let mut active_channels = stream_channels.max(1);
+
+    for _ in 0..limit {
+        let Some(frame) = ring.pop_frame() else {
+            break;
+        };
+        popped += 1;
+        let frame_channels = usize::from(frame.channels).max(1);
+        if frame_channels != active_channels {
+            if !interleaved_buf.is_empty() {
+                downmix_to_mono(interleaved_buf, active_channels, mono_buf);
+                interleaved_buf.clear();
+            }
+            active_channels = frame_channels;
+        }
+        interleaved_buf.extend_from_slice(&frame.samples[..frame_channels]);
+    }
+
+    if popped == 0 {
+        return 0;
+    }
+
+    if !interleaved_buf.is_empty() {
+        downmix_to_mono(interleaved_buf, active_channels, mono_buf);
+    }
+
+    resampler.process(mono_buf, resampled_buf);
+    for chunk in chunker.push_samples(resampled_buf) {
+        send_chunk(chunk_tx, chunk);
+    }
+
+    popped
+}
+
+fn send_chunk(chunk_tx: &Sender<AudioChunk>, chunk: AudioChunk) {
+    if let Err(err) = chunk_tx.try_send(chunk) {
+        tracing::warn!("failed to deliver audio chunk to receiver: {err}");
+    }
+}
+
+fn report_session_warnings(session: &mut ActiveSession, force: bool) {
+    let total_drops = session.ring.dropped_samples();
+    if total_drops > session.last_reported_drops {
+        let should_log = force
+            || session
+                .last_drop_log
+                .is_none_or(|prev| prev.elapsed() >= DROP_LOG_INTERVAL);
+        if should_log {
+            tracing::warn!(
+                total_dropped_samples = total_drops,
+                new_dropped_samples = total_drops - session.last_reported_drops,
+                "audio ring buffer overflowed; dropped oldest samples"
+            );
+            session.last_reported_drops = total_drops;
+            session.last_drop_log = Some(Instant::now());
+        }
+    }
+
+    let total_errors = session.stream_errors.load(Ordering::Relaxed);
+    if total_errors > session.last_reported_stream_errors {
+        tracing::warn!(
+            total_stream_errors = total_errors,
+            new_stream_errors = total_errors - session.last_reported_stream_errors,
+            "cpal input stream reported errors"
+        );
+        session.last_reported_stream_errors = total_errors;
+    }
+}
