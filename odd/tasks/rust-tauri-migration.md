@@ -1,0 +1,54 @@
+# Rust/Tauri migration of WhisperKey
+
+Objective: rebuild WhisperKey as a native Windows app (Rust backend, Tauri + React/TypeScript UI) with near-instant CUDA transcription on an RTX 4060 (sm_89) and an instant full VRAM release ("Game Mode").
+Branch: `feat/rust-tauri-migration`. Delivery strategy: `ask-on-risk`. Writers: Antigravity CLI agents (`agy --model gemini-pro-orchestrator-neon --dangerously-skip-permissions -p ...`), orchestrated by the parent. OpenCode is not used (L4). Test runner: `cargo test` (Rust), `pnpm` for the frontend. The Python app stays untouched and fully working during the migration.
+
+## Specs
+
+- **S1 — Workspace layout.** All new code lives under `desktop/`:
+  - `desktop/Cargo.toml`: Cargo workspace, members `src-tauri`, `crates/wk-protocol`, `crates/wk-audio`, `crates/wk-inference`.
+  - `desktop/.cargo/config.toml` with `[env]`: `LIBCLANG_PATH = "C:\\Program Files\\LLVM\\bin"`, `CUDA_PATH_V12_9 = "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"`, `CMAKE_CUDA_ARCHITECTURES = "89"`.
+  - Frontend at `desktop/` root (Vite + React + TypeScript), package manager **pnpm only** (never npm/yarn).
+  - Build note: if CMake reports `No CMAKE_C_COMPILER could be found` or MSBuild `FTK1011`, the cause is MAX_PATH; build with `CARGO_TARGET_DIR=C:/wkt`. CMake is in `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin` (add to PATH for builds).
+- **S2 — Agent 1, UI infrastructure.** User request: "inicialice el proyecto Tauri con React/TypeScript, configurando Tailwind CSS y una interfaz minimalista en modo oscuro." Tauri v2. One window showing: engine status (`stopped | loading | ready | error`), a "Game Mode" toggle, the last transcript, and a recording indicator. UI calls backend commands from S5 by name; until they exist, wire them to the stub commands in `src-tauri`.
+- **S3 — Agent 2, audio streaming (`crates/wk-audio`, lib).** User request: "implemente la captura del micrófono usando la librería de bajo nivel `cpal`, cortando el audio en bloques (chunks) pequeños mediante un VAD (Voice Activity Detection) e inyectándolos a un hilo paralelo."
+  - Public API: `Recorder::new(config: AudioConfig) -> Result<Recorder>`, `start(&self)`, `stop(&self)` (flushes a final chunk), `chunks(&self) -> crossbeam_channel::Receiver<AudioChunk>`.
+  - `AudioChunk { seq: u64, samples: Vec<f32>, is_final: bool }`, always 16 kHz mono f32 (downmix + resample from the device format inside the crate).
+  - cpal callback is O(1) and never allocates or blocks: it pushes into a bounded lock-free ring buffer; a worker thread does resampling + VAD + chunking. On overflow, drop oldest and count drops (never silently).
+  - VAD: RMS energy with hangover. A chunk is emitted when silence lasts ≥ 300 ms after speech, or speech reaches 8 s (hard cut), or `stop()` is called (`is_final: true`). Pure silence never produces a chunk.
+  - VAD and chunker are unit-tested on synthetic buffers without a microphone.
+- **S4 — Agent 3, CUDA inference sidecar (`crates/wk-inference`, bin `wk-inference`).** User request: "integre los bindings `whisper-rs` (conectados a `whisper.cpp` con soporte CUDA). El modelo (large-v3-turbo o distil-whisper) debe residir en la VRAM de la RTX 4060 y procesar los chunks del Agente 2 al instante."
+  - `whisper-rs` with feature `cuda`. Separate process (decision L3): it is the only process that touches CUDA.
+  - Speaks the protocol in S6 over stdin/stdout. Logs go to stderr only.
+  - Loads the model once on `load`, keeps one `WhisperState` alive and reuses it for every chunk (no reload per chunk). Greedy decoding, `no_context = true` between chunks, language and initial prompt from `load`.
+  - Default model `~/.whisperkey/models/ggml-large-v3-turbo.bin`; dev fallback `ggml-small.bin`. Model download is out of scope.
+- **S5 — Agent 4, VRAM manager (`src-tauri/src/sidecar.rs` + commands).** User request: "exponga un comando en Rust que destruya el puntero del modelo en memoria, liberando los 2GB de VRAM al instante hacia el sistema operativo cuando el usuario active el 'Modo Juego'."
+  - Adapted by decision L3: Game Mode kills the sidecar process; the OS frees 100% of its VRAM (measured: in-process drop leaves 70–320 MiB). 
+  - `SidecarManager` spawns `wk-inference` as a Tauri sidecar, assigns it to a Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, sends/receives S6 messages, restarts it once on unexpected death.
+  - Tauri commands: `engine_status() -> EngineStatus`, `engine_load()`, `game_mode_on()` (kill sidecar, wait for exit, emit status `stopped`), `game_mode_off()` (spawn + `load`), `transcribe_chunk` is internal (fed from wk-audio, not exposed to UI).
+  - Events to UI: `engine-status`, `transcript`.
+- **S6 — IPC protocol (`crates/wk-protocol`, lib).** Newline-delimited JSON, one message per line, serde with `#[serde(tag = "type", rename_all = "snake_case")]`.
+  - Requests (app → sidecar): `load { model_path, language, initial_prompt }`, `transcribe { id: u64, sample_rate: u32, samples_f32le_b64: String, is_final: bool }`, `shutdown {}`.
+  - Responses (sidecar → app): `ready { gpu: bool, model: String, load_ms: u64 }`, `transcript { id, text, inference_ms: u64 }`, `error { id: Option<u64>, message }`.
+  - Helpers `encode_samples(&[f32]) -> String` / `decode_samples(&str) -> Result<Vec<f32>>`, round-trip unit tested.
+- **S7 — Phase 3 packaging (later).** User request: "Asegura que los binarios de `whisper.cpp` (DLLs de CUDA) estén referenciados en el archivo `tauri.conf.json`", "Ejecuta `cargo tauri build`", "Verifica que en la carpeta `src-tauri/target/release/bundle/nsis/` se haya generado el instalador". Not part of Phase 2.
+- **Out of scope for Phase 2 (gap, not requested):** global hotkeys (F9/F10), text injection, config migration, updater. Needed for parity before the Python app can be retired.
+
+## Tasks
+
+| ID | Specs | Route | Status | Commit |
+|----|-------|-------|--------|--------|
+| T1 | S1, S2, S6 stubs | Antigravity agent 1 (sequential: everyone builds on it) | pending | — |
+| T2 | S3 | Antigravity agent 2 (parallel, owns `crates/wk-audio/**`) | pending | — |
+| T3 | S4, S6 | Antigravity agent 3 (parallel, owns `crates/wk-inference/**`, `crates/wk-protocol/**`) | pending | — |
+| T4 | S5 | Antigravity agent 4 (parallel, owns `src-tauri/**`) | pending | — |
+| T5 | integration | parent: wire audio → sidecar in `src-tauri`, `cargo check --workspace` | pending | — |
+
+Route evidence: the user mandates external CLI writers (L1), now Antigravity with the Neon orchestrator (L4). T2–T4 have disjoint edit surfaces and are each multi-file units; T1 runs first because the others need its workspace.
+
+## Log
+
+- **L1 (2026-11-29, user request, verbatim excerpt):** "Tu misión es migrar el proyecto local "WhisperKey" (Python) a una arquitectura de alto rendimiento utilizando Rust (Backend) y Tauri (React/TypeScript Frontend) para generar un instalador `.exe` nativo de Windows. El objetivo crítico es lograr transcripciones casi instantáneas (streaming audio chunking) optimizadas específicamente para una GPU NVIDIA RTX 4060 (8GB VRAM, arquitectura sm_89), incluyendo la liberación inmediata de VRAM bajo demanda para que el usuario pueda abrir videojuegos sin cuellos de botella." "No intentes escribir el código Rust tú mismo; usa `opencode`." "Detente y repórtame tu progreso al terminar cada fase."
+- **L2 (Phase 1):** Toolchain installed and validated: Rust 1.100.1 (MSVC), VS 2022 BuildTools 17.14, CUDA 12.9, LLVM 23.1.7. whisper-rs 0.15 + `cuda` builds and runs on sm_89. Gotchas recorded in S1. VRAM measurement with `ggml-small`: in-process drop left 247 MiB and 71 MiB above baseline in two runs; process exit returned to baseline.
+- **L3 (2026-12-02, user decision):** "Separate sidecar process" — inference runs in its own killable process.
+- **L4 (2026-12-02, user decision, verbatim):** "Descarta por completo el uso de OpenCode. Puedes utilizar Antigravity en la CLI ya que tiene modelos bastante buenos. De hecho, quiero que uses el Orquestador neón para las tareas de desarrollo de este proyecto." Resolved as model `gemini-pro-orchestrator-neon` in `agy` (OpenCode Go key had expired).

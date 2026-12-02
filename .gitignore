@@ -63,3 +63,9 @@ assets/bin-cuda/
 node_modules/
 web/node_modules/
 
+# Desktop (Tauri / Rust)
+desktop/target
+desktop/node_modules
+desktop/dist
+
+desktop/src-tauri/gen

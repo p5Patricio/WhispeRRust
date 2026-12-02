@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "src-tauri",
+    "crates/wk-protocol",
+    "crates/wk-audio",
+    "crates/wk-inference",
+]
