@@ -12,6 +12,11 @@ export interface TranscriptEventPayload {
   id?: number;
   text: string;
   inference_ms?: number;
+  is_final?: boolean;
+}
+
+export interface RecordingEventPayload {
+  active: boolean;
 }
 
 export interface TranscriptEntry {

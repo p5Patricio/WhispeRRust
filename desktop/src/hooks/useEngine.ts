@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
@@ -39,11 +39,11 @@ export interface UseEngineResult {
   gpu: boolean | null;
   error: string | null;
   gameMode: boolean;
-  isRecording: boolean;
   lastTranscript: TranscriptEntry | null;
   isPending: boolean;
   loadEngine: () => Promise<void>;
   toggleGameMode: (nextEnabled: boolean) => Promise<void>;
+  beginNewUtterance: () => void;
 }
 
 /**
@@ -56,9 +56,13 @@ export function useEngine(): UseEngineResult {
   const [gpu, setGpu] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [gameMode, setGameMode] = useState<boolean>(false);
-  const [isRecording, setIsRecording] = useState<boolean>(false);
   const [lastTranscript, setLastTranscript] = useState<TranscriptEntry | null>(null);
   const [isPending, setIsPending] = useState<boolean>(false);
+  const utteranceCompleteRef = useRef<boolean>(true);
+
+  const beginNewUtterance = useCallback(() => {
+    utteranceCompleteRef.current = true;
+  }, []);
 
   const applyStatusPayload = useCallback((payload: EngineStatusPayload | null | undefined) => {
     if (!payload) return;
@@ -70,9 +74,6 @@ export function useEngine(): UseEngineResult {
     }
     if (payload.gpu !== undefined) {
       setGpu(payload.gpu ?? null);
-    }
-    if (typeof payload.recording === "boolean") {
-      setIsRecording(payload.recording);
     }
     if (payload.state === "error") {
       setError(payload.message ?? "Engine reported an error");
@@ -110,13 +111,26 @@ export function useEngine(): UseEngineResult {
 
         const unlistenB = await listen<TranscriptEventPayload>("transcript", (event) => {
           if (cancelled || !event.payload) return;
-          const text = event.payload.text?.trim();
-          if (!text) return;
-          setLastTranscript({
-            text,
+          const chunkText = event.payload.text?.trim();
+          const isFinal = Boolean(event.payload.is_final);
+          const shouldStartNew = utteranceCompleteRef.current;
+
+          if (!chunkText) {
+            if (isFinal) {
+              utteranceCompleteRef.current = true;
+            }
+            return;
+          }
+
+          setLastTranscript((prev) => ({
+            text:
+              shouldStartNew || !prev?.text
+                ? chunkText
+                : `${prev.text} ${chunkText}`,
             inferenceMs: event.payload.inference_ms,
             receivedAt: formatTimestamp(new Date()),
-          });
+          }));
+          utteranceCompleteRef.current = isFinal;
         });
         if (cancelled) {
           unlistenB();
@@ -155,9 +169,6 @@ export function useEngine(): UseEngineResult {
     try {
       await invoke(nextEnabled ? "game_mode_on" : "game_mode_off");
       setGameMode(nextEnabled);
-      if (nextEnabled) {
-        setIsRecording(false);
-      }
     } catch (err) {
       setError(formatError(err));
     } finally {
@@ -171,10 +182,10 @@ export function useEngine(): UseEngineResult {
     gpu,
     error,
     gameMode,
-    isRecording,
     lastTranscript,
     isPending,
     loadEngine,
     toggleGameMode,
+    beginNewUtterance,
   };
 }

@@ -54,6 +54,8 @@ pub enum Response {
         id: u64,
         text: String,
         inference_ms: u64,
+        #[serde(default)]
+        is_final: bool,
     },
     Error {
         id: Option<u64>,
@@ -63,7 +65,7 @@ pub enum Response {
 
 /// Encode 32-bit float PCM samples as little-endian bytes wrapped in standard base64.
 pub fn encode_samples(samples: &[f32]) -> String {
-    let mut bytes = Vec::with_capacity(samples.len() * std::mem::size_of::<f32>());
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(samples));
     for &sample in samples {
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
@@ -73,13 +75,11 @@ pub fn encode_samples(samples: &[f32]) -> String {
 /// Decode standard base64 little-endian 32-bit float PCM samples.
 pub fn decode_samples(encoded: &str) -> Result<Vec<f32>, ProtocolError> {
     let bytes = STANDARD.decode(encoded)?;
-    if bytes.len() % 4 != 0 {
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
         return Err(ProtocolError::InvalidSampleByteLength(bytes.len()));
     }
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect())
+    Ok(chunks.iter().copied().map(f32::from_le_bytes).collect())
 }
 
 /// Serialize a protocol message as one JSON line followed by a newline and flush the writer.
@@ -198,6 +198,7 @@ mod tests {
             id: 99,
             text: "Hola mundo".to_string(),
             inference_ms: 85,
+            is_final: true,
         };
 
         let value = serde_json::to_value(&resp).unwrap();
@@ -205,10 +206,27 @@ mod tests {
         assert_eq!(value["id"], 99);
         assert_eq!(value["text"], "Hola mundo");
         assert_eq!(value["inference_ms"], 85);
+        assert_eq!(value["is_final"], true);
 
         let json = serde_json::to_string(&resp).unwrap();
         let decoded: Response = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn response_transcript_legacy_json_defaults_is_final_false() {
+        let decoded: Response =
+            serde_json::from_str(r#"{"type":"transcript","id":99,"text":"Hola mundo","inference_ms":85}"#)
+                .unwrap();
+        assert_eq!(
+            decoded,
+            Response::Transcript {
+                id: 99,
+                text: "Hola mundo".to_string(),
+                inference_ms: 85,
+                is_final: false,
+            }
+        );
     }
 
     #[test]

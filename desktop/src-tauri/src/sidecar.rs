@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -12,7 +12,10 @@ use wk_protocol::{encode_samples, read_message, write_message, ProtocolError, Re
 
 use crate::job::JobObject;
 use crate::resolver::{resolve_model_path, resolve_sidecar_path};
-use crate::state::{EngineState, EngineStateMachine, EngineStatus, TranscriptEvent, TransitionAction};
+use crate::state::{
+    EngineState, EngineStateMachine, EngineStatus, RecordingEvent, TranscriptEvent,
+    TransitionAction,
+};
 
 /// Errors returned by `SidecarManager` operations.
 #[derive(Debug, Error)]
@@ -36,10 +39,11 @@ pub enum SidecarError {
     NotReady,
 }
 
-/// Sink for forwarding sidecar status updates, transcripts, and stderr logs to the host app.
+/// Sink for forwarding sidecar status updates, transcripts, recording state, and stderr logs to the host app.
 pub trait EventSink: Send + Sync + 'static {
     fn emit_status(&self, status: EngineStatus);
     fn emit_transcript(&self, event: TranscriptEvent);
+    fn emit_recording(&self, event: RecordingEvent);
     fn log_stderr(&self, line: &str);
 }
 
@@ -108,6 +112,23 @@ impl SidecarManager {
         guard.sm.status_payload()
     }
 
+    /// Returns `true` when the sidecar engine is loaded and ready for inference.
+    pub fn is_ready(&self) -> bool {
+        Self::is_ready_inner(&self.inner)
+    }
+
+    /// Returns a weak handle allowing background workers to send chunks without blocking drop.
+    pub fn transcriber(&self) -> SidecarTranscriber {
+        SidecarTranscriber {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
+    /// Returns the shared event sink associated with this manager.
+    pub fn sink(&self) -> Arc<dyn EventSink> {
+        Arc::clone(&self.inner.sink)
+    }
+
     /// Spawns the sidecar if needed and sends the S6 `load` command.
     pub fn engine_load(&self) -> Result<(), SidecarError> {
         Self::engine_load_inner(&self.inner)
@@ -131,6 +152,21 @@ impl SidecarManager {
         sample_rate: u32,
         is_final: bool,
     ) -> Result<(), SidecarError> {
+        Self::transcribe_chunk_inner(&self.inner, id, samples, sample_rate, is_final)
+    }
+
+    fn is_ready_inner(inner: &SidecarInner) -> bool {
+        let guard = inner.state.lock().expect("sidecar state mutex poisoned");
+        matches!(guard.sm.state(), EngineState::Ready)
+    }
+
+    fn transcribe_chunk_inner(
+        inner: &SidecarInner,
+        id: u64,
+        samples: &[f32],
+        sample_rate: u32,
+        is_final: bool,
+    ) -> Result<(), SidecarError> {
         let req = Request::Transcribe {
             id,
             sample_rate,
@@ -138,11 +174,7 @@ impl SidecarManager {
             is_final,
         };
 
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .expect("sidecar state mutex poisoned");
+        let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
         if !matches!(guard.sm.state(), EngineState::Ready) {
             return Err(SidecarError::NotReady);
         }
@@ -400,6 +432,7 @@ impl SidecarManager {
                     id,
                     text,
                     inference_ms,
+                    is_final,
                 })) => {
                     {
                         let guard = inner.state.lock().expect("sidecar state mutex poisoned");
@@ -411,6 +444,7 @@ impl SidecarManager {
                         id,
                         text,
                         inference_ms,
+                        is_final,
                     });
                 }
                 Ok(Some(Response::Error { id, message })) => {
@@ -511,5 +545,34 @@ impl Drop for SidecarManager {
                 }
             }
         }
+    }
+}
+
+/// Weak handle to [`SidecarManager`] for background worker threads such as the audio forwarder.
+#[derive(Clone)]
+pub struct SidecarTranscriber {
+    inner: Weak<SidecarInner>,
+}
+
+impl SidecarTranscriber {
+    /// Returns `true` if the underlying sidecar manager is alive and `Ready`.
+    pub fn is_ready(&self) -> bool {
+        self.inner
+            .upgrade()
+            .is_some_and(|inner| SidecarManager::is_ready_inner(&inner))
+    }
+
+    /// Sends a `Request::Transcribe` frame if the underlying sidecar manager is alive and `Ready`.
+    pub fn transcribe_chunk(
+        &self,
+        id: u64,
+        samples: &[f32],
+        sample_rate: u32,
+        is_final: bool,
+    ) -> Result<(), SidecarError> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Err(SidecarError::NotReady);
+        };
+        SidecarManager::transcribe_chunk_inner(&inner, id, samples, sample_rate, is_final)
     }
 }

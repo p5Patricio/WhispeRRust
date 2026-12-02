@@ -12,6 +12,19 @@ fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+fn extract_bool_field(line: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\":");
+    let start = line.find(&needle)? + needle.len();
+    let rest = line[start..].trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn main() {
     let mode = std::env::args()
         .find_map(|arg| arg.strip_prefix("--mode=").map(str::to_string))
@@ -56,9 +69,10 @@ fn main() {
             }
         } else if line.contains("\"type\":\"transcribe\"") {
             let id = extract_u64_field(&line, "id").unwrap_or(0);
+            let is_final = extract_bool_field(&line, "is_final").unwrap_or(false);
             let _ = writeln!(
                 stdout,
-                "{{\"type\":\"transcript\",\"id\":{id},\"text\":\"hello from fake\",\"inference_ms\":2}}"
+                "{{\"type\":\"transcript\",\"id\":{id},\"text\":\"hello from fake\",\"inference_ms\":2,\"is_final\":{is_final}}}"
             );
             let _ = stdout.flush();
         } else if line.contains("\"type\":\"shutdown\"") {

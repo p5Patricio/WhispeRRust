@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use whisperkey_desktop_lib::sidecar::{EventSink, SidecarConfig, SidecarManager};
-use whisperkey_desktop_lib::state::{EngineStatus, TranscriptEvent};
+use whisperkey_desktop_lib::state::{EngineStatus, RecordingEvent, TranscriptEvent};
 
 #[derive(Default)]
 struct RecordedEvents {
@@ -88,6 +88,8 @@ impl EventSink for RecordingSink {
         guard.transcripts.push(event);
         self.cv.notify_all();
     }
+
+    fn emit_recording(&self, _event: RecordingEvent) {}
 
     fn log_stderr(&self, line: &str) {
         let mut guard = self.events.lock().unwrap();
@@ -234,6 +236,7 @@ fn transcribe_chunk_emits_transcript_event() {
             id: 7,
             text: "hello from fake".to_string(),
             inference_ms: 2,
+            is_final: true,
         }
     );
 }

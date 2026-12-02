@@ -31,6 +31,13 @@ pub struct TranscriptEvent {
     pub id: u64,
     pub text: String,
     pub inference_ms: u64,
+    pub is_final: bool,
+}
+
+/// Serializable payload emitted via the `recording` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RecordingEvent {
+    pub active: bool,
 }
 
 /// Side effect requested by a state machine transition.

@@ -87,6 +87,7 @@ pub fn run_loop<R: BufRead, W: Write, E: InferenceEngine>(
                         id,
                         text,
                         inference_ms: started.elapsed().as_millis() as u64,
+                        is_final,
                     },
                     Err(message) => Response::Error {
                         id: Some(id),
@@ -235,7 +236,7 @@ mod tests {
         ));
         assert!(matches!(
             &responses[2],
-            Response::Transcript { id: 2, text, .. } if text == "hello"
+            Response::Transcript { id: 2, text, is_final: true, .. } if text == "hello"
         ));
     }
 
@@ -286,7 +287,7 @@ mod tests {
         ));
         assert!(matches!(
             &responses[2],
-            Response::Transcript { id: 3, text, .. } if text == "recovered"
+            Response::Transcript { id: 3, text, is_final: true, .. } if text == "recovered"
         ));
     }
 
@@ -337,11 +338,11 @@ mod tests {
         assert!(matches!(&responses[0], Response::Ready { .. }));
         assert!(matches!(
             &responses[1],
-            Response::Transcript { id: 10, text, .. } if text == "transcribed"
+            Response::Transcript { id: 10, text, is_final: false, .. } if text == "transcribed"
         ));
         assert!(matches!(
             &responses[2],
-            Response::Transcript { id: 11, text, .. } if text == "transcribed"
+            Response::Transcript { id: 11, text, is_final: true, .. } if text == "transcribed"
         ));
     }
 

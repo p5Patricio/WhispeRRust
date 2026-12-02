@@ -1,8 +1,10 @@
 import { EngineStatusBadge } from "./components/EngineStatusBadge";
 import { GameModeToggle } from "./components/GameModeToggle";
+import { HoldToTalkButton } from "./components/HoldToTalkButton";
 import { RecordingIndicator } from "./components/RecordingIndicator";
 import { TranscriptCard } from "./components/TranscriptCard";
 import { useEngine } from "./hooks/useEngine";
+import { useRecording } from "./hooks/useRecording";
 
 export function App() {
   const {
@@ -11,14 +13,25 @@ export function App() {
     gpu,
     error,
     gameMode,
-    isRecording,
     lastTranscript,
     isPending,
     loadEngine,
     toggleGameMode,
+    beginNewUtterance,
   } = useEngine();
 
+  const {
+    isRecording,
+    recordingError,
+    startRecording,
+    stopRecording,
+  } = useRecording({
+    engineReady: status === "ready",
+    onRecordingStart: beginNewUtterance,
+  });
+
   const canLoadEngine = (status === "stopped" || status === "error") && !gameMode;
+  const activeError = error ?? recordingError;
 
   return (
     <main className="flex h-screen flex-col gap-3 bg-[#0b0c0f] p-4 text-zinc-100 select-none">
@@ -33,6 +46,13 @@ export function App() {
       </header>
 
       <RecordingIndicator isRecording={isRecording} disabled={gameMode} />
+
+      <HoldToTalkButton
+        isRecording={isRecording}
+        disabled={status !== "ready"}
+        onPressStart={() => void startRecording()}
+        onPressEnd={() => void stopRecording()}
+      />
 
       <GameModeToggle
         enabled={gameMode}
@@ -51,12 +71,12 @@ export function App() {
         </button>
       ) : null}
 
-      {error ? (
+      {activeError ? (
         <div
           role="alert"
           className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200"
         >
-          {error}
+          {activeError}
         </div>
       ) : null}
 

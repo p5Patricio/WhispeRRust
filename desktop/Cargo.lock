@@ -4137,12 +4137,15 @@ dependencies = [
 name = "whisperkey-desktop"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
+ "hound",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "thiserror 2.0.21",
  "windows 0.62.2",
+ "wk-audio",
  "wk-protocol",
 ]
 
