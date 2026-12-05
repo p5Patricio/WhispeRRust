@@ -39,7 +39,7 @@ export function App() {
         <div className="flex items-center gap-2">
           <span className="h-2.5 w-2.5 rounded-sm bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.6)]" />
           <h1 className="text-base font-semibold tracking-tight text-zinc-100">
-            WhisperKey
+            WhispeRRust
           </h1>
         </div>
         <EngineStatusBadge status={status} model={model} gpu={gpu} />
