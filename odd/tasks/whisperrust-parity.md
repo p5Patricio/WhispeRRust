@@ -1,0 +1,45 @@
+# WhispeRRust parity with the Python app (block 2)
+
+Objective: port the remaining user-facing features of `whisperkey/` so WhispeRRust can fully replace the Python app.
+Branch: one feature branch per unit off local `main`, fast-forwarded into local `main` when done. Delivery: local only, no push. Writers: Antigravity (`agy --model gemini-pro-orchestrator-neon`); parent may write Rust probes/tests. Test runner: `cargo test --workspace` and `pnpm build` in `desktop/`.
+
+## Specs
+
+- **S1 — Config.** A TOML config with the Python schema and defaults (`whisperkey/config.py:13-50`) and its validation rules (`:142-230`). Missing file → written from a commented template. `audio.device` is a first-class key, fixing the Python bug where `write_config` drops it. Location and import from the Python config are pending decision D1.
+- **S2 — Configurable hotkeys.** `hotkeys.ptt` (default f9), `toggle` (f10), `cancel` (esc: discards the recording in progress without transcribing it, only while recording), `load_model_key` ("" = off; toggles Game Mode).
+- **S3 — Sounds.** Generated beeps, no asset files: start 1200 Hz/100 ms, stop 800/100, ready 1000/80 + 1200/80, done 1400/60, error 400/300. Gated by `audio.notification_sounds`.
+- **S4 — History.** `~/.whisperkey/history.jsonl`, `{"timestamp": UTC ISO-8601, "text": stripped}`, empty text skipped, newest first (default 100), trimmed to the last 500 lines after each utterance, clear deletes the file. One entry per completed utterance.
+- **S5 — Models.** `model.name` in auto, tiny, base, small, medium, large-v1, large-v2, large-v3, large-v3-turbo.
+  - Auto picks by VRAM (via `nvidia-smi`): under 4 GB tiny, 4-6 base, 6-10 small, 10-16 medium, 16 or more large-v3.
+  - Download from `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-<name>.bin` to `~/.whisperkey/models/`, through a `.part` file, with 3 attempts, a 30 s timeout, a content-length check and progress events.
+  - `transcription.language` and `prompt` are passed to the sidecar `load`.
+- **S6 — Tray.** A tray icon reflecting idle, loading, ready and error. Menu: Load or Download model / Game Mode, Settings, Quit. Closing the window hides it to the tray.
+- **S7 — Overlay pill.** A floating always-on-top, click-through pill near the taskbar corner from `overlay.position`.
+  - States, texts and colours as in `overlay.py:35-43`, in English: Listening, Recording, Transcribing, Preparing, Cancelled, Error.
+  - Error auto-hides after 5 s and Cancelled after 1.2 s. Transcribing shows elapsed seconds after 3 s. `overlay.enabled` and `opacity` are respected.
+- **S8 — Settings and onboarding.** A settings view with Model, Audio, Hotkeys, Overlay, History and System tabs (fields as in `settings_gui.py`), plus autostart via `HKCU\...\Run`, value `WhispeRRust`. First-run onboarding: Welcome, Hardware, Microphone, Hotkeys, Autostart, Tutorial, then `app.first_run=false`.
+- **S9 — Updater.** Release channel pending decision D2. It must never be picked up by the Python updater, which takes the last `.exe` of the latest release in `p5Patricio/WhisperKey`.
+
+## Open decisions
+
+- **D1 — Config location:** own `%APPDATA%\WhispeRRust\config.toml` with a one-time import from `%APPDATA%\WhisperKey\config.toml`, or share the Python file.
+- **D2 — Release channel for WhispeRRust:** a separate repo, or the same repo with a scheme the Python updater cannot pick up.
+
+## Tasks
+
+| ID | Specs | Route | Status | Commit |
+|----|-------|-------|--------|--------|
+| T1 | S1, S2 | Antigravity (config crate + hotkey wiring) | blocked on D1 | — |
+| T2 | S3, S4 | Antigravity (sounds + history) | pending | — |
+| T3 | S5 | Antigravity (model management) | pending | — |
+| T4 | S6 | Antigravity (tray) | pending | — |
+| T5 | S7 | Antigravity (overlay window) | pending | — |
+| T6 | S8 | Antigravity (settings + onboarding + autostart) | pending | — |
+| T7 | S9 | Antigravity (updater) | blocked on D2 | — |
+
+Order: T1 first, because every other unit reads config. Then T2-T5, then T6, because the settings view edits every key. T7 runs last.
+
+## Log
+
+- **L1 (2026-12-12, user request, verbatim):** "Si sube todo a main, guarda el avance en documentacion y sigue con el bloque 2". Interpreted as fast-forwarding local `main` without a push, because the user asked on 2026-12-05 to keep everything local.
+- **L2 (mapping evidence):** an explorer mapped `whisperkey/` (config, models, tray, overlay, settings, onboarding, sounds, history, updater) with path:line evidence. Specs above are taken from it.
