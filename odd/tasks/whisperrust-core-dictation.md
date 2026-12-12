@@ -23,7 +23,7 @@ Branch: `feat/whisperrust-core-dictation` (from local `main` 7a79074). Delivery:
 |----|-------|-------|--------|--------|
 | T1 | S1, S3 | Antigravity agent 7 (hotkeys + single instance, `src-tauri`) | done | (block 1 commit) |
 | T2 | S2 | Antigravity agent 7, same run (injection module + wiring) | done | (block 1 commit, shared with T1: `lib.rs`/`Cargo.toml` wiring overlaps) |
-| T3 | S4 | user: speak into the headset mic in the installed app | pending | — |
+| T3 | S4 | user: speak into the headset mic in the installed app | done (user-verified) | — |
 
 Route evidence: the user mandates external writers for production code (L1/L4 of `rust-tauri-migration.md`). T1 and T2 share `src-tauri/src/lib.rs` (wiring), so they run in one agent; they are committed separately.
 
@@ -38,3 +38,4 @@ Route evidence: the user mandates external writers for production code (L1/L4 of
   - Three launches left one process (S3).
   - The live paste was not verified. The default input is a HyperX Cloud III headset, so TTS played through it reached the mic at max RMS 0.0128, below the VAD threshold 0.015 (0 of 200 frames). No chunk was produced, as S3 of the migration spec requires. S4 needs a human voice.
   - UX nit: the "engine not ready" error stays visible after the engine becomes Ready, until the next recording starts.
+- **L4 (2026-12-12, user evidence, verbatim):** "hice la prueba, parece que todo está funcionando bien la transcripción de texto está funcionando en la herramienta de rust". S4 is verified by the user with a real voice in the installed app. Block 1 is complete.
