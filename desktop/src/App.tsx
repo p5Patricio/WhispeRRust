@@ -1,6 +1,7 @@
 import { EngineStatusBadge } from "./components/EngineStatusBadge";
 import { GameModeToggle } from "./components/GameModeToggle";
 import { HoldToTalkButton } from "./components/HoldToTalkButton";
+import { HotkeyHint } from "./components/HotkeyHint";
 import { RecordingIndicator } from "./components/RecordingIndicator";
 import { TranscriptCard } from "./components/TranscriptCard";
 import { useEngine } from "./hooks/useEngine";
@@ -53,6 +54,8 @@ export function App() {
         onPressStart={() => void startRecording()}
         onPressEnd={() => void stopRecording()}
       />
+
+      <HotkeyHint />
 
       <GameModeToggle
         enabled={gameMode}

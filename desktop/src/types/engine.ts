@@ -19,6 +19,10 @@ export interface RecordingEventPayload {
   active: boolean;
 }
 
+export interface HotkeyErrorEventPayload {
+  message: string;
+}
+
 export interface TranscriptEntry {
   text: string;
   inferenceMs?: number;

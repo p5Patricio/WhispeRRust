@@ -1,27 +1,32 @@
 //! Tauri desktop application entry point and IPC command handlers.
 
+pub mod hotkeys;
+pub mod injection;
 pub mod job;
 pub mod recording;
 pub mod resolver;
 pub mod sidecar;
 pub mod state;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 use wk_audio::{AudioConfig, Recorder};
 
+use crate::hotkeys::HotkeyStateMachine;
+use crate::injection::InjectionWorker;
 use crate::sidecar::{EventSink, SidecarManager};
 use crate::state::{EngineStatus, RecordingEvent, TranscriptEvent};
 
 /// Event sink forwarding sidecar lifecycle events and stderr logs to the Tauri runtime.
 pub struct TauriEventSink {
     app: AppHandle,
+    injector: InjectionWorker,
 }
 
 impl TauriEventSink {
-    pub fn new(app: AppHandle) -> Self {
-        Self { app }
+    pub fn new(app: AppHandle, injector: InjectionWorker) -> Self {
+        Self { app, injector }
     }
 }
 
@@ -33,6 +38,7 @@ impl EventSink for TauriEventSink {
     }
 
     fn emit_transcript(&self, event: TranscriptEvent) {
+        self.injector.enqueue(event.clone());
         if let Err(err) = self.app.emit("transcript", event) {
             eprintln!("[whisperkey] failed to emit transcript: {err}");
         }
@@ -66,6 +72,7 @@ async fn engine_load(manager: State<'_, SidecarManager>) -> Result<(), String> {
 async fn game_mode_on(
     manager: State<'_, SidecarManager>,
     recorder: State<'_, Arc<Recorder>>,
+    hotkey_sm: State<'_, Arc<Mutex<HotkeyStateMachine>>>,
 ) -> Result<(), String> {
     if recorder.is_recording() {
         let rec = Arc::clone(&recorder);
@@ -75,6 +82,9 @@ async fn game_mode_on(
         })
         .await
         .map_err(|e| e.to_string())??;
+        if let Ok(mut guard) = hotkey_sm.lock() {
+            guard.reset_active();
+        }
     }
     manager.game_mode_on_async().await
 }
@@ -106,28 +116,63 @@ async fn recording_start(
 async fn recording_stop(
     manager: State<'_, SidecarManager>,
     recorder: State<'_, Arc<Recorder>>,
+    hotkey_sm: State<'_, Arc<Mutex<HotkeyStateMachine>>>,
 ) -> Result<(), String> {
     let rec = Arc::clone(&recorder);
     let sink = manager.sink();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         recording::stop_recording(rec.as_ref(), sink.as_ref())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if res.is_ok() {
+        if let Ok(mut guard) = hotkey_sm.lock() {
+            guard.reset_active();
+        }
+    }
+    res
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }));
+    }
+
+    builder
         .setup(|app| {
-            let sink = Arc::new(TauriEventSink::new(app.handle().clone()));
+            let injector = InjectionWorker::spawn();
+            let sink = Arc::new(TauriEventSink::new(app.handle().clone(), injector));
             let manager = SidecarManager::new(sink);
-            let recorder = Recorder::new(AudioConfig::default())
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let recorder = Arc::new(
+                Recorder::new(AudioConfig::default())
+                    .map_err(|e| std::io::Error::other(e.to_string()))?,
+            );
             let _forwarder =
                 recording::spawn_chunk_forwarder(recorder.chunks(), manager.transcriber());
+            let hotkey_sm = Arc::new(Mutex::new(HotkeyStateMachine::new()));
+
+            #[cfg(desktop)]
+            hotkeys::register_hotkeys(
+                app.handle(),
+                Arc::clone(&hotkey_sm),
+                Arc::clone(&recorder),
+                manager.transcriber(),
+                manager.sink(),
+            );
+
             app.manage(manager);
-            app.manage(Arc::new(recorder));
+            app.manage(recorder);
+            app.manage(hotkey_sm);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

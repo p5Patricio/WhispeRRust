@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { RecordingEventPayload } from "../types/engine";
+import type {
+  HotkeyErrorEventPayload,
+  RecordingEventPayload,
+} from "../types/engine";
 
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -51,6 +54,7 @@ export function useRecording({
   useEffect(() => {
     let cancelled = false;
     let unlistenRecording: UnlistenFn | undefined;
+    let unlistenHotkeyError: UnlistenFn | undefined;
 
     async function subscribe() {
       try {
@@ -61,6 +65,7 @@ export function useRecording({
             const active = Boolean(event.payload.active);
             setIsRecording(active);
             if (active) {
+              setRecordingError(null);
               onRecordingStartRef.current?.();
             } else {
               pressActiveRef.current = false;
@@ -72,6 +77,19 @@ export function useRecording({
         } else {
           unlistenRecording = unlisten;
         }
+
+        const unlistenError = await listen<HotkeyErrorEventPayload>(
+          "hotkey-error",
+          (event) => {
+            if (cancelled || !event.payload?.message) return;
+            setRecordingError(event.payload.message);
+          },
+        );
+        if (cancelled) {
+          unlistenError();
+        } else {
+          unlistenHotkeyError = unlistenError;
+        }
       } catch {
         // Ignore event registration failure outside Tauri runtime.
       }
@@ -82,6 +100,7 @@ export function useRecording({
     return () => {
       cancelled = true;
       unlistenRecording?.();
+      unlistenHotkeyError?.();
     };
   }, []);
 

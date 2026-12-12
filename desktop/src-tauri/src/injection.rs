@@ -1,0 +1,681 @@
+//! Streaming text injection via clipboard save/poll/paste/restore on a dedicated worker thread.
+
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use thiserror::Error;
+
+use crate::state::TranscriptEvent;
+
+/// Maximum clipboard text size (in bytes) eligible for save and restore (5 MB).
+pub const CLIPBOARD_SIZE_LIMIT: usize = 5 * 1024 * 1024;
+/// Interval between clipboard readback polls waiting for OS confirmation.
+pub const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(4);
+/// Maximum wait before logging a warning and pasting anyway.
+pub const CLIPBOARD_POLL_TIMEOUT: Duration = Duration::from_millis(500);
+/// Delay after sending Ctrl+V before restoring the previous clipboard contents.
+pub const RESTORE_DELAY: Duration = Duration::from_millis(120);
+
+/// Errors returned by text injection operations.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum InjectionError {
+    #[error("clipboard error: {0}")]
+    Clipboard(String),
+    #[error("paste keystroke injection failed: {0}")]
+    PasteFailed(String),
+    #[error("paste keystroke injection is not supported on this platform")]
+    UnsupportedPlatform,
+}
+
+/// Abstraction over system clipboard access for unit testing without OS state.
+pub trait Clipboard: Send {
+    fn get_text(&mut self) -> Option<String>;
+    fn set_text(&mut self, text: &str) -> Result<(), InjectionError>;
+}
+
+/// Abstraction over OS paste shortcut synthesis (Ctrl+V on Windows).
+pub trait PasteKeys: Send {
+    fn send_paste(&mut self) -> Result<(), InjectionError>;
+}
+
+/// Monotonic clock and sleep abstraction for deterministic timing tests.
+pub trait Clock: Send {
+    fn now_monotonic(&self) -> Duration;
+    fn sleep(&mut self, duration: Duration);
+}
+
+/// Injects a single non-empty text segment into the active window via clipboard + Ctrl+V.
+pub fn inject_segment(
+    text: &str,
+    clipboard: &mut impl Clipboard,
+    paste_keys: &mut impl PasteKeys,
+    clock: &mut impl Clock,
+) -> Result<(), InjectionError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+
+    let previous = clipboard
+        .get_text()
+        .filter(|prev| prev.len() <= CLIPBOARD_SIZE_LIMIT);
+
+    if let Err(err) = clipboard.set_text(text) {
+        if let Some(prev) = previous {
+            let _ = clipboard.set_text(&prev);
+        }
+        return Err(err);
+    }
+
+    let deadline = clock.now_monotonic() + CLIPBOARD_POLL_TIMEOUT;
+    let mut confirmed = false;
+    while clock.now_monotonic() < deadline {
+        if clipboard.get_text().as_deref() == Some(text) {
+            confirmed = true;
+            break;
+        }
+        clock.sleep(CLIPBOARD_POLL_INTERVAL);
+    }
+
+    if !confirmed {
+        eprintln!(
+            "[whisperkey] clipboard did not confirm text within {} ms; pasting anyway",
+            CLIPBOARD_POLL_TIMEOUT.as_millis()
+        );
+    }
+
+    let paste_result = paste_keys.send_paste();
+    if let Some(prev) = previous {
+        if paste_result.is_ok() {
+            clock.sleep(RESTORE_DELAY);
+        }
+        if let Err(restore_err) = clipboard.set_text(&prev) {
+            eprintln!("[whisperkey] failed to restore clipboard: {restore_err}");
+        }
+    }
+
+    paste_result
+}
+
+/// Joins streaming transcript chunks within one utterance and resets on `is_final`.
+#[derive(Debug, Default)]
+pub struct UtteranceJoiner {
+    has_emitted: bool,
+}
+
+impl UtteranceJoiner {
+    /// Creates a fresh [`UtteranceJoiner`] at the start of an utterance.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Formats the next transcript segment, prefixing a space after the first segment.
+    pub fn next_segment(&mut self, text: &str, is_final: bool) -> Option<String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            if is_final {
+                self.has_emitted = false;
+            }
+            return None;
+        }
+
+        let segment = if self.has_emitted {
+            format!(" {trimmed}")
+        } else {
+            trimmed.to_string()
+        };
+        self.has_emitted = !is_final;
+        Some(segment)
+    }
+}
+
+/// Runs the sequential text injection loop over a channel of [`TranscriptEvent`]s.
+pub fn run_injection_loop(
+    rx: Receiver<TranscriptEvent>,
+    clipboard: &mut impl Clipboard,
+    paste_keys: &mut impl PasteKeys,
+    clock: &mut impl Clock,
+) {
+    let mut joiner = UtteranceJoiner::new();
+    while let Ok(event) = rx.recv() {
+        if let Some(segment) = joiner.next_segment(&event.text, event.is_final) {
+            if let Err(err) = inject_segment(&segment, clipboard, paste_keys, clock) {
+                eprintln!("[whisperkey] failed to inject transcript {}: {err}", event.id);
+            }
+        }
+    }
+}
+
+/// Production monotonic clock backed by `std::time::Instant` and `std::thread::sleep`.
+pub struct SystemClock {
+    epoch: Instant,
+}
+
+impl SystemClock {
+    pub fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for SystemClock {
+    fn now_monotonic(&self) -> Duration {
+        self.epoch.elapsed()
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        thread::sleep(duration);
+    }
+}
+
+/// Production clipboard implementation backed by `arboard`.
+#[derive(Default)]
+pub struct ArboardClipboard {
+    inner: Option<arboard::Clipboard>,
+}
+
+impl ArboardClipboard {
+    pub fn new() -> Self {
+        Self {
+            inner: arboard::Clipboard::new().ok(),
+        }
+    }
+
+    fn ensure_clipboard(&mut self) -> Result<&mut arboard::Clipboard, InjectionError> {
+        if self.inner.is_none() {
+            self.inner = Some(
+                arboard::Clipboard::new()
+                    .map_err(|e| InjectionError::Clipboard(e.to_string()))?,
+            );
+        }
+        Ok(self.inner.as_mut().expect("clipboard initialized above"))
+    }
+}
+
+impl Clipboard for ArboardClipboard {
+    fn get_text(&mut self) -> Option<String> {
+        self.ensure_clipboard().ok()?.get_text().ok()
+    }
+
+    fn set_text(&mut self, text: &str) -> Result<(), InjectionError> {
+        self.ensure_clipboard()?
+            .set_text(text)
+            .map_err(|e| InjectionError::Clipboard(e.to_string()))
+    }
+}
+
+/// Windows paste synthesizer using Win32 `SendInput` for `Ctrl+V`.
+#[cfg(windows)]
+#[derive(Default)]
+pub struct WindowsPasteKeys;
+
+#[cfg(windows)]
+impl PasteKeys for WindowsPasteKeys {
+    fn send_paste(&mut self) -> Result<(), InjectionError> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+            KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_V,
+        };
+
+        fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }
+        }
+
+        let inputs = [
+            key_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+            key_input(VK_V, KEYBD_EVENT_FLAGS(0)),
+            key_input(VK_V, KEYEVENTF_KEYUP),
+            key_input(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+
+        let cb_size = i32::try_from(std::mem::size_of::<INPUT>())
+            .map_err(|e| InjectionError::PasteFailed(e.to_string()))?;
+        // SAFETY: `inputs` is a contiguous array of initialized `INPUT` records with exact size `cb_size`.
+        let sent = unsafe { SendInput(&inputs, cb_size) };
+        if sent as usize != inputs.len() {
+            return Err(InjectionError::PasteFailed(format!(
+                "SendInput dispatched {sent} of {} events",
+                inputs.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Fallback paste implementation for non-Windows targets.
+#[cfg(not(windows))]
+#[derive(Default)]
+pub struct UnsupportedPasteKeys;
+
+#[cfg(not(windows))]
+impl PasteKeys for UnsupportedPasteKeys {
+    fn send_paste(&mut self) -> Result<(), InjectionError> {
+        Err(InjectionError::UnsupportedPlatform)
+    }
+}
+
+/// Dedicated background worker sequentially injecting transcripts without blocking the sidecar reader.
+pub struct InjectionWorker {
+    tx: Option<Sender<TranscriptEvent>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl InjectionWorker {
+    /// Spawns the `"wk-text-injector"` worker thread and returns a handle for non-blocking enqueues.
+    pub fn spawn() -> Self {
+        let (tx, rx) = unbounded::<TranscriptEvent>();
+        let handle = thread::Builder::new()
+            .name("wk-text-injector".to_string())
+            .spawn(move || {
+                let mut clipboard = ArboardClipboard::new();
+                #[cfg(windows)]
+                let mut paste_keys = WindowsPasteKeys;
+                #[cfg(not(windows))]
+                let mut paste_keys = UnsupportedPasteKeys;
+                let mut clock = SystemClock::new();
+                run_injection_loop(rx, &mut clipboard, &mut paste_keys, &mut clock);
+            })
+            .expect("failed to spawn text injection worker thread");
+
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    /// Enqueues a transcript event for injection without blocking the caller.
+    pub fn enqueue(&self, event: TranscriptEvent) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(event);
+        }
+    }
+}
+
+impl Drop for InjectionWorker {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Op {
+        GetText,
+        SetText(String),
+        SendPaste,
+        Sleep(Duration),
+    }
+
+    struct FakeClipboard {
+        current: Option<String>,
+        stale_reads_on_set: usize,
+        stale_reads_remaining: usize,
+        ops: Arc<Mutex<Vec<Op>>>,
+    }
+
+    impl FakeClipboard {
+        fn new(initial: Option<&str>, ops: Arc<Mutex<Vec<Op>>>) -> Self {
+            Self {
+                current: initial.map(str::to_string),
+                stale_reads_on_set: 0,
+                stale_reads_remaining: 0,
+                ops,
+            }
+        }
+    }
+
+    impl Clipboard for FakeClipboard {
+        fn get_text(&mut self) -> Option<String> {
+            self.ops.lock().unwrap().push(Op::GetText);
+            if self.stale_reads_remaining > 0 {
+                self.stale_reads_remaining -= 1;
+                return Some("stale".to_string());
+            }
+            self.current.clone()
+        }
+
+        fn set_text(&mut self, text: &str) -> Result<(), InjectionError> {
+            self.ops.lock().unwrap().push(Op::SetText(text.to_string()));
+            self.current = Some(text.to_string());
+            self.stale_reads_remaining = self.stale_reads_on_set;
+            Ok(())
+        }
+    }
+
+    struct FakePasteKeys {
+        fail_with: Option<String>,
+        pasted: Vec<String>,
+        clipboard_snapshot: Arc<Mutex<Option<String>>>,
+        ops: Arc<Mutex<Vec<Op>>>,
+    }
+
+    impl FakePasteKeys {
+        fn new(ops: Arc<Mutex<Vec<Op>>>) -> Self {
+            Self {
+                fail_with: None,
+                pasted: Vec::new(),
+                clipboard_snapshot: Arc::new(Mutex::new(None)),
+                ops,
+            }
+        }
+    }
+
+    impl PasteKeys for FakePasteKeys {
+        fn send_paste(&mut self) -> Result<(), InjectionError> {
+            self.ops.lock().unwrap().push(Op::SendPaste);
+            if let Some(err) = &self.fail_with {
+                return Err(InjectionError::PasteFailed(err.clone()));
+            }
+            if let Some(text) = self.clipboard_snapshot.lock().unwrap().clone() {
+                self.pasted.push(text);
+            }
+            Ok(())
+        }
+    }
+
+    struct FakeClock {
+        now: Duration,
+        ops: Arc<Mutex<Vec<Op>>>,
+    }
+
+    impl FakeClock {
+        fn new(ops: Arc<Mutex<Vec<Op>>>) -> Self {
+            Self {
+                now: Duration::ZERO,
+                ops,
+            }
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now_monotonic(&self) -> Duration {
+            self.now
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            self.ops.lock().unwrap().push(Op::Sleep(duration));
+            self.now += duration;
+        }
+    }
+
+    #[test]
+    fn inject_segment_call_order_save_set_poll_paste_wait_restore() {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let mut clipboard = FakeClipboard::new(Some("old"), Arc::clone(&ops));
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        let mut clock = FakeClock::new(Arc::clone(&ops));
+
+        inject_segment("hello", &mut clipboard, &mut paste, &mut clock).unwrap();
+
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec![
+                Op::GetText,
+                Op::SetText("hello".to_string()),
+                Op::GetText,
+                Op::SendPaste,
+                Op::Sleep(RESTORE_DELAY),
+                Op::SetText("old".to_string()),
+            ]
+        );
+        assert_eq!(clipboard.current.as_deref(), Some("old"));
+
+        ops.lock().unwrap().clear();
+        clipboard.stale_reads_on_set = 2;
+        inject_segment("world", &mut clipboard, &mut paste, &mut clock).unwrap();
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec![
+                Op::GetText,
+                Op::SetText("world".to_string()),
+                Op::GetText,
+                Op::Sleep(CLIPBOARD_POLL_INTERVAL),
+                Op::GetText,
+                Op::Sleep(CLIPBOARD_POLL_INTERVAL),
+                Op::GetText,
+                Op::SendPaste,
+                Op::Sleep(RESTORE_DELAY),
+                Op::SetText("old".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn inject_segment_does_not_restore_clipboard_over_5mb() {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let oversized = "a".repeat(CLIPBOARD_SIZE_LIMIT + 1);
+        let mut clipboard = FakeClipboard::new(Some(&oversized), Arc::clone(&ops));
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        let mut clock = FakeClock::new(Arc::clone(&ops));
+
+        inject_segment("hello", &mut clipboard, &mut paste, &mut clock).unwrap();
+
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec![
+                Op::GetText,
+                Op::SetText("hello".to_string()),
+                Op::GetText,
+                Op::SendPaste,
+            ]
+        );
+        assert_eq!(clipboard.current.as_deref(), Some("hello"));
+
+        ops.lock().unwrap().clear();
+        let exact_limit = "b".repeat(CLIPBOARD_SIZE_LIMIT);
+        let mut exact_clipboard = FakeClipboard::new(Some(&exact_limit), Arc::clone(&ops));
+        inject_segment("hello", &mut exact_clipboard, &mut paste, &mut clock).unwrap();
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec![
+                Op::GetText,
+                Op::SetText("hello".to_string()),
+                Op::GetText,
+                Op::SendPaste,
+                Op::Sleep(RESTORE_DELAY),
+                Op::SetText(exact_limit),
+            ]
+        );
+    }
+
+    #[test]
+    fn inject_segment_does_not_restore_non_text_clipboard() {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let mut clipboard = FakeClipboard::new(None, Arc::clone(&ops));
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        let mut clock = FakeClock::new(Arc::clone(&ops));
+
+        inject_segment("hello", &mut clipboard, &mut paste, &mut clock).unwrap();
+
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec![
+                Op::GetText,
+                Op::SetText("hello".to_string()),
+                Op::GetText,
+                Op::SendPaste,
+            ]
+        );
+        assert_eq!(clipboard.current.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn inject_segment_empty_text_is_noop_with_zero_clipboard_calls() {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let mut clipboard = FakeClipboard::new(Some("old"), Arc::clone(&ops));
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        let mut clock = FakeClock::new(Arc::clone(&ops));
+
+        inject_segment("", &mut clipboard, &mut paste, &mut clock).unwrap();
+
+        assert!(ops.lock().unwrap().is_empty());
+        assert_eq!(clipboard.current.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn inject_segment_poll_timeout_still_pastes_and_restores() {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let mut clipboard = FakeClipboard::new(Some("old"), Arc::clone(&ops));
+        clipboard.stale_reads_on_set = usize::MAX;
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        let mut clock = FakeClock::new(Arc::clone(&ops));
+
+        inject_segment("hello", &mut clipboard, &mut paste, &mut clock).unwrap();
+
+        let recorded = ops.lock().unwrap();
+        let poll_sleeps = recorded
+            .iter()
+            .filter(|op| **op == Op::Sleep(CLIPBOARD_POLL_INTERVAL))
+            .count();
+        assert_eq!(poll_sleeps, 125);
+        assert!(recorded.contains(&Op::SendPaste));
+        assert_eq!(
+            recorded[recorded.len() - 3..],
+            [
+                Op::SendPaste,
+                Op::Sleep(RESTORE_DELAY),
+                Op::SetText("old".to_string()),
+            ]
+        );
+        assert_eq!(clipboard.current.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn inject_segment_paste_failure_still_restores_clipboard() {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let mut clipboard = FakeClipboard::new(Some("old"), Arc::clone(&ops));
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        paste.fail_with = Some("SendInput blocked".to_string());
+        let mut clock = FakeClock::new(Arc::clone(&ops));
+
+        let err = inject_segment("hello", &mut clipboard, &mut paste, &mut clock)
+            .expect_err("paste failure must propagate");
+        assert!(matches!(err, InjectionError::PasteFailed(_)));
+        assert_eq!(
+            *ops.lock().unwrap(),
+            vec![
+                Op::GetText,
+                Op::SetText("hello".to_string()),
+                Op::GetText,
+                Op::SendPaste,
+                Op::SetText("old".to_string()),
+            ]
+        );
+        assert_eq!(clipboard.current.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn utterance_joiner_prefixes_space_after_first_segment() {
+        let mut joiner = UtteranceJoiner::new();
+        assert_eq!(joiner.next_segment("Hello", false).as_deref(), Some("Hello"));
+        assert_eq!(
+            joiner.next_segment("world", false).as_deref(),
+            Some(" world")
+        );
+        assert_eq!(joiner.next_segment("!", true).as_deref(), Some(" !"));
+    }
+
+    #[test]
+    fn utterance_joiner_skips_empty_and_whitespace_segments() {
+        let mut joiner = UtteranceJoiner::new();
+        assert_eq!(joiner.next_segment("", false), None);
+        assert_eq!(joiner.next_segment("Hello", false).as_deref(), Some("Hello"));
+        assert_eq!(joiner.next_segment("   ", false), None);
+        assert_eq!(
+            joiner.next_segment("world", true).as_deref(),
+            Some(" world")
+        );
+    }
+
+    #[test]
+    fn utterance_joiner_resets_after_is_final() {
+        let mut joiner = UtteranceJoiner::new();
+        assert_eq!(joiner.next_segment("Hello", true).as_deref(), Some("Hello"));
+        assert_eq!(joiner.next_segment("Next", false).as_deref(), Some("Next"));
+
+        assert_eq!(joiner.next_segment("", true), None);
+        assert_eq!(joiner.next_segment("Fresh", true).as_deref(), Some("Fresh"));
+    }
+
+    #[test]
+    fn injection_worker_loop_processes_events_in_order() {
+        struct RecordingClipboard {
+            snapshot: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Clipboard for RecordingClipboard {
+            fn get_text(&mut self) -> Option<String> {
+                self.snapshot.lock().unwrap().clone()
+            }
+
+            fn set_text(&mut self, text: &str) -> Result<(), InjectionError> {
+                *self.snapshot.lock().unwrap() = Some(text.to_string());
+                Ok(())
+            }
+        }
+
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let snapshot = Arc::new(Mutex::new(Some("keep".to_string())));
+        let mut clipboard = RecordingClipboard {
+            snapshot: Arc::clone(&snapshot),
+        };
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        paste.clipboard_snapshot = Arc::clone(&snapshot);
+        let mut clock = FakeClock::new(ops);
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(TranscriptEvent {
+            id: 1,
+            text: "Hello".to_string(),
+            inference_ms: 10,
+            is_final: false,
+        })
+        .unwrap();
+        tx.send(TranscriptEvent {
+            id: 2,
+            text: "world".to_string(),
+            inference_ms: 12,
+            is_final: true,
+        })
+        .unwrap();
+        tx.send(TranscriptEvent {
+            id: 3,
+            text: "Again".to_string(),
+            inference_ms: 11,
+            is_final: true,
+        })
+        .unwrap();
+        drop(tx);
+
+        run_injection_loop(rx, &mut clipboard, &mut paste, &mut clock);
+
+        assert_eq!(paste.pasted, vec!["Hello", " world", "Again"]);
+        assert_eq!(snapshot.lock().unwrap().as_deref(), Some("keep"));
+    }
+}

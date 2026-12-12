@@ -40,6 +40,12 @@ pub struct RecordingEvent {
     pub active: bool,
 }
 
+/// Serializable payload emitted via the `hotkey-error` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HotkeyErrorEvent {
+    pub message: String,
+}
+
 /// Side effect requested by a state machine transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransitionAction {
