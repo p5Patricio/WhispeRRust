@@ -23,6 +23,7 @@ export function App() {
 
   const {
     isRecording,
+    wasCancelled,
     recordingError,
     startRecording,
     stopRecording,
@@ -46,7 +47,11 @@ export function App() {
         <EngineStatusBadge status={status} model={model} gpu={gpu} />
       </header>
 
-      <RecordingIndicator isRecording={isRecording} disabled={gameMode} />
+      <RecordingIndicator
+        isRecording={isRecording}
+        disabled={gameMode}
+        cancelled={wasCancelled}
+      />
 
       <HoldToTalkButton
         isRecording={isRecording}

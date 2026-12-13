@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "1"
 thiserror = "2"
 crossbeam-channel = "0.5"
 arboard = "3"
@@ -23,6 +24,7 @@ wk-protocol = { path = "../crates/wk-protocol" }
 
 [dev-dependencies]
 hound = "3.5"
+tempfile = "3"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-global-shortcut = "2"

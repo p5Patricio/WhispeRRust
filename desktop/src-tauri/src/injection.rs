@@ -1,5 +1,7 @@
 //! Streaming text injection via clipboard save/poll/paste/restore on a dedicated worker thread.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -97,6 +99,40 @@ pub fn inject_segment(
     paste_result
 }
 
+/// Coordinates utterance cancellation between audio forwarding, sidecar transcripts, and injection.
+///
+/// Chunks stream during recording, so text already pasted before a cancel stays in the target
+/// window; any transcript of the cancelled utterance arriving after cancel is dropped here.
+#[derive(Debug, Default)]
+pub struct UtteranceGate {
+    current_epoch: AtomicU64,
+    min_accepted_epoch: AtomicU64,
+}
+
+impl UtteranceGate {
+    /// Creates an [`UtteranceGate`] starting at epoch 0.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Stamps a chunk sequence number with the active utterance epoch in the upper 32 bits.
+    pub fn stamp_chunk_id(&self, seq: u64) -> u64 {
+        let epoch = self.current_epoch.load(Ordering::Acquire);
+        (epoch << 32) | (seq & 0xFFFF_FFFF)
+    }
+
+    /// Returns `true` when `chunk_id` belongs to a cancelled utterance epoch.
+    pub fn is_cancelled(&self, chunk_id: u64) -> bool {
+        (chunk_id >> 32) < self.min_accepted_epoch.load(Ordering::Acquire)
+    }
+
+    /// Advances the active epoch so in-flight chunks and transcripts from the current utterance drop.
+    pub fn cancel_current(&self) {
+        let next = self.current_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.min_accepted_epoch.fetch_max(next, Ordering::AcqRel);
+    }
+}
+
 /// Joins streaming transcript chunks within one utterance and resets on `is_final`.
 #[derive(Debug, Default)]
 pub struct UtteranceJoiner {
@@ -107,6 +143,11 @@ impl UtteranceJoiner {
     /// Creates a fresh [`UtteranceJoiner`] at the start of an utterance.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Resets joiner spacing state for a new utterance.
+    pub fn reset(&mut self) {
+        self.has_emitted = false;
     }
 
     /// Formats the next transcript segment, prefixing a space after the first segment.
@@ -129,6 +170,34 @@ impl UtteranceJoiner {
     }
 }
 
+/// Runs the sequential text injection loop, dropping cancelled utterances via `gate`.
+pub fn run_injection_loop_with_gate(
+    rx: Receiver<TranscriptEvent>,
+    clipboard: &mut impl Clipboard,
+    paste_keys: &mut impl PasteKeys,
+    clock: &mut impl Clock,
+    gate: &UtteranceGate,
+) {
+    let mut joiner = UtteranceJoiner::new();
+    let mut last_epoch = 0u64;
+    while let Ok(event) = rx.recv() {
+        if gate.is_cancelled(event.id) {
+            joiner.reset();
+            continue;
+        }
+        let epoch = event.id >> 32;
+        if epoch != last_epoch {
+            joiner.reset();
+            last_epoch = epoch;
+        }
+        if let Some(segment) = joiner.next_segment(&event.text, event.is_final) {
+            if let Err(err) = inject_segment(&segment, clipboard, paste_keys, clock) {
+                eprintln!("[whisperkey] failed to inject transcript {}: {err}", event.id);
+            }
+        }
+    }
+}
+
 /// Runs the sequential text injection loop over a channel of [`TranscriptEvent`]s.
 pub fn run_injection_loop(
     rx: Receiver<TranscriptEvent>,
@@ -136,14 +205,8 @@ pub fn run_injection_loop(
     paste_keys: &mut impl PasteKeys,
     clock: &mut impl Clock,
 ) {
-    let mut joiner = UtteranceJoiner::new();
-    while let Ok(event) = rx.recv() {
-        if let Some(segment) = joiner.next_segment(&event.text, event.is_final) {
-            if let Err(err) = inject_segment(&segment, clipboard, paste_keys, clock) {
-                eprintln!("[whisperkey] failed to inject transcript {}: {err}", event.id);
-            }
-        }
-    }
+    let gate = UtteranceGate::new();
+    run_injection_loop_with_gate(rx, clipboard, paste_keys, clock, &gate);
 }
 
 /// Production monotonic clock backed by `std::time::Instant` and `std::thread::sleep`.
@@ -281,6 +344,11 @@ pub struct InjectionWorker {
 impl InjectionWorker {
     /// Spawns the `"wk-text-injector"` worker thread and returns a handle for non-blocking enqueues.
     pub fn spawn() -> Self {
+        Self::spawn_with_gate(Arc::new(UtteranceGate::new()))
+    }
+
+    /// Spawns the `"wk-text-injector"` worker thread wired to a shared [`UtteranceGate`].
+    pub fn spawn_with_gate(gate: Arc<UtteranceGate>) -> Self {
         let (tx, rx) = unbounded::<TranscriptEvent>();
         let handle = thread::Builder::new()
             .name("wk-text-injector".to_string())
@@ -291,7 +359,7 @@ impl InjectionWorker {
                 #[cfg(not(windows))]
                 let mut paste_keys = UnsupportedPasteKeys;
                 let mut clock = SystemClock::new();
-                run_injection_loop(rx, &mut clipboard, &mut paste_keys, &mut clock);
+                run_injection_loop_with_gate(rx, &mut clipboard, &mut paste_keys, &mut clock, &gate);
             })
             .expect("failed to spawn text injection worker thread");
 
@@ -676,6 +744,73 @@ mod tests {
         run_injection_loop(rx, &mut clipboard, &mut paste, &mut clock);
 
         assert_eq!(paste.pasted, vec!["Hello", " world", "Again"]);
+        assert_eq!(snapshot.lock().unwrap().as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn injection_loop_drops_cancelled_utterance_and_resets_joiner_for_next_utterance() {
+        struct RecordingClipboard {
+            snapshot: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Clipboard for RecordingClipboard {
+            fn get_text(&mut self) -> Option<String> {
+                self.snapshot.lock().unwrap().clone()
+            }
+
+            fn set_text(&mut self, text: &str) -> Result<(), InjectionError> {
+                *self.snapshot.lock().unwrap() = Some(text.to_string());
+                Ok(())
+            }
+        }
+
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let snapshot = Arc::new(Mutex::new(Some("keep".to_string())));
+        let mut clipboard = RecordingClipboard {
+            snapshot: Arc::clone(&snapshot),
+        };
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        paste.clipboard_snapshot = Arc::clone(&snapshot);
+        let mut clock = FakeClock::new(ops);
+
+        let gate = UtteranceGate::new();
+        let id_before_cancel = gate.stamp_chunk_id(0);
+        let id_dropped_after_cancel = gate.stamp_chunk_id(1);
+        assert!(!gate.is_cancelled(id_before_cancel));
+
+        gate.cancel_current();
+        assert!(gate.is_cancelled(id_before_cancel));
+        assert!(gate.is_cancelled(id_dropped_after_cancel));
+
+        let id_next_utterance = gate.stamp_chunk_id(0);
+        assert!(!gate.is_cancelled(id_next_utterance));
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(TranscriptEvent {
+            id: id_before_cancel,
+            text: "First".to_string(),
+            inference_ms: 10,
+            is_final: false,
+        })
+        .unwrap();
+        tx.send(TranscriptEvent {
+            id: id_dropped_after_cancel,
+            text: "should drop".to_string(),
+            inference_ms: 10,
+            is_final: true,
+        })
+        .unwrap();
+        tx.send(TranscriptEvent {
+            id: id_next_utterance,
+            text: "Fresh".to_string(),
+            inference_ms: 10,
+            is_final: true,
+        })
+        .unwrap();
+        drop(tx);
+
+        run_injection_loop_with_gate(rx, &mut clipboard, &mut paste, &mut clock, &gate);
+        assert_eq!(paste.pasted, vec!["Fresh"]);
         assert_eq!(snapshot.lock().unwrap().as_deref(), Some("keep"));
     }
 }

@@ -25,6 +25,7 @@ const DRAIN_BATCH_LIMIT: usize = 512;
 enum WorkerCommand {
     Start(Sender<Result<()>>),
     Stop(Sender<Result<()>>),
+    Cancel(Sender<Result<()>>),
     Shutdown,
 }
 
@@ -99,6 +100,17 @@ impl Recorder {
             .send(WorkerCommand::Stop(reply_tx))
             .map_err(|_| AudioError::WorkerUnavailable)?;
         reply_rx.recv().map_err(|_| AudioError::WorkerUnavailable)?
+    }
+
+    /// Stops microphone capture immediately without draining buffered frames or flushing a final chunk.
+    pub fn cancel(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .send(WorkerCommand::Cancel(reply_tx))
+            .map_err(|_| AudioError::WorkerUnavailable)?;
+        reply_rx.recv().map_err(|_| AudioError::WorkerUnavailable)??;
+        while self.chunk_rx.try_recv().is_ok() {}
+        Ok(())
     }
 
     /// Returns a receiver handle for outgoing [`AudioChunk`] values.
@@ -249,11 +261,22 @@ fn handle_command(
             let _ = reply.send(Ok(()));
             true
         }
+        WorkerCommand::Cancel(reply) => {
+            cancel_session(active, is_recording);
+            let _ = reply.send(Ok(()));
+            true
+        }
         WorkerCommand::Shutdown => {
             stop_session(active, chunk_tx, is_recording);
             false
         }
     }
+}
+
+fn cancel_session(active: &mut Option<ActiveSession>, is_recording: &Arc<AtomicBool>) {
+    // Drop the active stream and chunker immediately without draining or flushing a final chunk.
+    drop(active.take());
+    is_recording.store(false, Ordering::Release);
 }
 
 fn stop_session(

@@ -1,5 +1,6 @@
 //! Tauri desktop application entry point and IPC command handlers.
 
+pub mod config;
 pub mod hotkeys;
 pub mod injection;
 pub mod job;
@@ -13,20 +14,26 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use wk_audio::{AudioConfig, Recorder};
 
-use crate::hotkeys::HotkeyStateMachine;
-use crate::injection::InjectionWorker;
-use crate::sidecar::{EventSink, SidecarManager};
+use crate::config::Config;
+use crate::hotkeys::{CancelShortcutController, HotkeyStateMachine};
+use crate::injection::{InjectionWorker, UtteranceGate};
+use crate::sidecar::{EventSink, SidecarConfig, SidecarManager};
 use crate::state::{EngineStatus, RecordingEvent, TranscriptEvent};
 
 /// Event sink forwarding sidecar lifecycle events and stderr logs to the Tauri runtime.
 pub struct TauriEventSink {
     app: AppHandle,
     injector: InjectionWorker,
+    gate: Arc<UtteranceGate>,
 }
 
 impl TauriEventSink {
-    pub fn new(app: AppHandle, injector: InjectionWorker) -> Self {
-        Self { app, injector }
+    pub fn new(app: AppHandle, injector: InjectionWorker, gate: Arc<UtteranceGate>) -> Self {
+        Self {
+            app,
+            injector,
+            gate,
+        }
     }
 }
 
@@ -38,6 +45,9 @@ impl EventSink for TauriEventSink {
     }
 
     fn emit_transcript(&self, event: TranscriptEvent) {
+        if self.gate.is_cancelled(event.id) {
+            return;
+        }
         self.injector.enqueue(event.clone());
         if let Err(err) = self.app.emit("transcript", event) {
             eprintln!("[whisperkey] failed to emit transcript: {err}");
@@ -50,9 +60,38 @@ impl EventSink for TauriEventSink {
         }
     }
 
+    fn emit_recording_cancelled(&self) {
+        if let Err(err) = self.app.emit("recording-cancelled", ()) {
+            eprintln!("[whisperkey] failed to emit recording-cancelled: {err}");
+        }
+    }
+
     fn log_stderr(&self, line: &str) {
         eprintln!("[wk-inference] {line}");
     }
+}
+
+/// Returns the current in-memory application configuration.
+#[tauri::command]
+fn get_config(config: State<'_, Mutex<Config>>) -> Result<Config, String> {
+    config
+        .lock()
+        .map(|guard| guard.clone())
+        .map_err(|_| "configuration state lock poisoned".to_string())
+}
+
+/// Validates and writes a new application configuration to disk.
+///
+/// Hotkey changes saved this way apply on the next application start.
+#[tauri::command]
+fn save_config(new_config: Config, config: State<'_, Mutex<Config>>) -> Result<(), String> {
+    config::validate_config(&new_config)?;
+    config::write_config(&new_config)?;
+    let mut guard = config
+        .lock()
+        .map_err(|_| "configuration state lock poisoned".to_string())?;
+    *guard = new_config;
+    Ok(())
 }
 
 /// Returns the current inference engine status.
@@ -70,11 +109,14 @@ async fn engine_load(manager: State<'_, SidecarManager>) -> Result<(), String> {
 /// Enables Game Mode by stopping any active recording, killing the sidecar process, and releasing 100% of its VRAM.
 #[tauri::command]
 async fn game_mode_on(
+    app: AppHandle,
     manager: State<'_, SidecarManager>,
     recorder: State<'_, Arc<Recorder>>,
     hotkey_sm: State<'_, Arc<Mutex<HotkeyStateMachine>>>,
+    cancel_ctrl: State<'_, CancelShortcutController>,
 ) -> Result<(), String> {
     if recorder.is_recording() {
+        cancel_ctrl.disable(&app);
         let rec = Arc::clone(&recorder);
         let sink = manager.sink();
         tauri::async_runtime::spawn_blocking(move || {
@@ -114,10 +156,13 @@ async fn recording_start(
 /// Stops microphone capture and flushes any remaining speech chunk.
 #[tauri::command]
 async fn recording_stop(
+    app: AppHandle,
     manager: State<'_, SidecarManager>,
     recorder: State<'_, Arc<Recorder>>,
     hotkey_sm: State<'_, Arc<Mutex<HotkeyStateMachine>>>,
+    cancel_ctrl: State<'_, CancelShortcutController>,
 ) -> Result<(), String> {
+    cancel_ctrl.disable(&app);
     let rec = Arc::clone(&recorder);
     let sink = manager.sink();
     let res = tauri::async_runtime::spawn_blocking(move || {
@@ -150,26 +195,55 @@ pub fn run() {
 
     builder
         .setup(|app| {
-            let injector = InjectionWorker::spawn();
-            let sink = Arc::new(TauriEventSink::new(app.handle().clone(), injector));
-            let manager = SidecarManager::new(sink);
+            let app_config = config::load_config();
+            let utterance_gate = Arc::new(UtteranceGate::new());
+            let injector = InjectionWorker::spawn_with_gate(Arc::clone(&utterance_gate));
+            let sink = Arc::new(TauriEventSink::new(
+                app.handle().clone(),
+                injector,
+                Arc::clone(&utterance_gate),
+            ));
+
+            let sidecar_config = SidecarConfig {
+                language: (!app_config.transcription.language.trim().is_empty())
+                    .then(|| app_config.transcription.language.clone()),
+                initial_prompt: (!app_config.transcription.prompt.is_empty())
+                    .then(|| app_config.transcription.prompt.clone()),
+                ..SidecarConfig::default()
+            };
+            let manager = SidecarManager::with_config(sink, sidecar_config);
+
+            let audio_config = AudioConfig {
+                device_name: (!app_config.audio.device.trim().is_empty())
+                    .then(|| app_config.audio.device.clone()),
+                ..AudioConfig::default()
+            };
             let recorder = Arc::new(
-                Recorder::new(AudioConfig::default())
-                    .map_err(|e| std::io::Error::other(e.to_string()))?,
+                Recorder::new(audio_config).map_err(|e| std::io::Error::other(e.to_string()))?,
             );
-            let _forwarder =
-                recording::spawn_chunk_forwarder(recorder.chunks(), manager.transcriber());
+            let _forwarder = recording::spawn_chunk_forwarder_with_gate(
+                recorder.chunks(),
+                manager.transcriber(),
+                Arc::clone(&utterance_gate),
+            );
             let hotkey_sm = Arc::new(Mutex::new(HotkeyStateMachine::new()));
 
             #[cfg(desktop)]
-            hotkeys::register_hotkeys(
+            let cancel_ctrl = hotkeys::register_hotkeys(
                 app.handle(),
+                &app_config.hotkeys,
                 Arc::clone(&hotkey_sm),
                 Arc::clone(&recorder),
                 manager.transcriber(),
                 manager.sink(),
+                Arc::clone(&utterance_gate),
             );
+            #[cfg(not(desktop))]
+            let cancel_ctrl = CancelShortcutController::disabled();
 
+            app.manage(Mutex::new(app_config));
+            app.manage(utterance_gate);
+            app.manage(cancel_ctrl);
             app.manage(manager);
             app.manage(recorder);
             app.manage(hotkey_sm);
@@ -182,6 +256,8 @@ pub fn run() {
             game_mode_off,
             recording_start,
             recording_stop,
+            get_config,
+            save_config,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -129,6 +129,7 @@ fn test_config(mode: &str) -> SidecarConfig {
         binary_path: Some(fake_sidecar_binary()),
         extra_args: vec![format!("--mode={mode}")],
         model_path: Some(PathBuf::from("fake-model.bin")),
+        ..SidecarConfig::default()
     }
 }
 

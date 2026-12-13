@@ -19,26 +19,37 @@ export interface UseRecordingOptions {
 
 export interface UseRecordingResult {
   isRecording: boolean;
+  wasCancelled: boolean;
   recordingError: string | null;
   startRecording: () => Promise<void>;
   stopRecording: () => Promise<void>;
 }
 
 /**
- * Container hook owning push-to-talk recording state, `recording` event subscription,
- * and `recording_start` / `recording_stop` Tauri IPC calls.
+ * Container hook owning push-to-talk recording state, `recording` / `recording-cancelled`
+ * event subscriptions, and `recording_start` / `recording_stop` Tauri IPC calls.
  */
 export function useRecording({
   engineReady,
   onRecordingStart,
 }: UseRecordingOptions): UseRecordingResult {
   const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [wasCancelled, setWasCancelled] = useState<boolean>(false);
   const [recordingError, setRecordingError] = useState<string | null>(null);
 
   const pressActiveRef = useRef<boolean>(false);
   const isRecordingRef = useRef<boolean>(false);
+  const cancelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onRecordingStartRef = useRef(onRecordingStart);
   onRecordingStartRef.current = onRecordingStart;
+
+  const clearCancelBadge = useCallback(() => {
+    if (cancelTimerRef.current !== null) {
+      clearTimeout(cancelTimerRef.current);
+      cancelTimerRef.current = null;
+    }
+    setWasCancelled(false);
+  }, []);
 
   useEffect(() => {
     isRecordingRef.current = isRecording;
@@ -48,12 +59,14 @@ export function useRecording({
     if (!engineReady) {
       pressActiveRef.current = false;
       setIsRecording(false);
+      clearCancelBadge();
     }
-  }, [engineReady]);
+  }, [engineReady, clearCancelBadge]);
 
   useEffect(() => {
     let cancelled = false;
     let unlistenRecording: UnlistenFn | undefined;
+    let unlistenCancelled: UnlistenFn | undefined;
     let unlistenHotkeyError: UnlistenFn | undefined;
 
     async function subscribe() {
@@ -65,6 +78,7 @@ export function useRecording({
             const active = Boolean(event.payload.active);
             setIsRecording(active);
             if (active) {
+              clearCancelBadge();
               setRecordingError(null);
               onRecordingStartRef.current?.();
             } else {
@@ -76,6 +90,25 @@ export function useRecording({
           unlisten();
         } else {
           unlistenRecording = unlisten;
+        }
+
+        const unlistenCancelEvent = await listen("recording-cancelled", () => {
+          if (cancelled) return;
+          pressActiveRef.current = false;
+          setIsRecording(false);
+          if (cancelTimerRef.current !== null) {
+            clearTimeout(cancelTimerRef.current);
+          }
+          setWasCancelled(true);
+          cancelTimerRef.current = setTimeout(() => {
+            cancelTimerRef.current = null;
+            setWasCancelled(false);
+          }, 1500);
+        });
+        if (cancelled) {
+          unlistenCancelEvent();
+        } else {
+          unlistenCancelled = unlistenCancelEvent;
         }
 
         const unlistenError = await listen<HotkeyErrorEventPayload>(
@@ -100,13 +133,19 @@ export function useRecording({
     return () => {
       cancelled = true;
       unlistenRecording?.();
+      unlistenCancelled?.();
       unlistenHotkeyError?.();
+      if (cancelTimerRef.current !== null) {
+        clearTimeout(cancelTimerRef.current);
+        cancelTimerRef.current = null;
+      }
     };
-  }, []);
+  }, [clearCancelBadge]);
 
   const startRecording = useCallback(async () => {
     if (!engineReady || pressActiveRef.current) return;
     pressActiveRef.current = true;
+    clearCancelBadge();
     setRecordingError(null);
     try {
       await invoke("recording_start");
@@ -114,7 +153,7 @@ export function useRecording({
       pressActiveRef.current = false;
       setRecordingError(formatError(err));
     }
-  }, [engineReady]);
+  }, [engineReady, clearCancelBadge]);
 
   const stopRecording = useCallback(async () => {
     if (!pressActiveRef.current && !isRecordingRef.current) return;
@@ -128,6 +167,7 @@ export function useRecording({
 
   return {
     isRecording,
+    wasCancelled,
     recordingError,
     startRecording,
     stopRecording,

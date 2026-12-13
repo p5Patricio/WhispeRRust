@@ -44,15 +44,18 @@ pub trait EventSink: Send + Sync + 'static {
     fn emit_status(&self, status: EngineStatus);
     fn emit_transcript(&self, event: TranscriptEvent);
     fn emit_recording(&self, event: RecordingEvent);
+    fn emit_recording_cancelled(&self) {}
     fn log_stderr(&self, line: &str);
 }
 
-/// Configuration overrides for `SidecarManager` (primarily used by integration tests).
+/// Configuration overrides and load parameters for `SidecarManager`.
 #[derive(Debug, Clone, Default)]
 pub struct SidecarConfig {
     pub binary_path: Option<PathBuf>,
     pub extra_args: Vec<String>,
     pub model_path: Option<PathBuf>,
+    pub language: Option<String>,
+    pub initial_prompt: Option<String>,
 }
 
 struct ActiveProcess {
@@ -331,10 +334,24 @@ impl SidecarManager {
             .take()
             .ok_or_else(|| SidecarError::Io(std::io::Error::other("missing child stderr")))?;
 
+        let language = inner
+            .config
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|lang| !lang.is_empty())
+            .map(str::to_string);
+        let initial_prompt = inner
+            .config
+            .initial_prompt
+            .as_deref()
+            .filter(|prompt| !prompt.is_empty())
+            .map(str::to_string);
+
         let load_req = Request::Load {
             model_path: model_path.to_string_lossy().into_owned(),
-            language: Some("auto".to_string()),
-            initial_prompt: Some(String::new()),
+            language,
+            initial_prompt,
         };
 
         if let Err(err) = write_message(&mut stdin, &load_req) {
@@ -560,6 +577,30 @@ impl SidecarTranscriber {
         self.inner
             .upgrade()
             .is_some_and(|inner| SidecarManager::is_ready_inner(&inner))
+    }
+
+    /// Returns `true` if the underlying sidecar manager is currently `Ready` or `Loading`.
+    pub fn is_loaded_or_loading(&self) -> bool {
+        self.inner.upgrade().is_some_and(|inner| {
+            let guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            matches!(guard.sm.state(), EngineState::Ready | EngineState::Loading)
+        })
+    }
+
+    /// Enables Game Mode by killing the sidecar process and releasing VRAM.
+    pub fn game_mode_on(&self) -> Result<(), SidecarError> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Err(SidecarError::NotReady);
+        };
+        SidecarManager::game_mode_on_inner(&inner)
+    }
+
+    /// Disables Game Mode by spawning the sidecar and reloading the model.
+    pub fn game_mode_off(&self) -> Result<(), SidecarError> {
+        let Some(inner) = self.inner.upgrade() else {
+            return Err(SidecarError::NotReady);
+        };
+        SidecarManager::game_mode_off_inner(&inner)
     }
 
     /// Sends a `Request::Transcribe` frame if the underlying sidecar manager is alive and `Ready`.

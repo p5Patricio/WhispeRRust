@@ -5,6 +5,7 @@ use std::thread::{self, JoinHandle};
 use crossbeam_channel::Receiver;
 use wk_audio::{AudioChunk, Recorder, TARGET_SAMPLE_RATE};
 
+use crate::injection::UtteranceGate;
 use crate::sidecar::{EventSink, SidecarError, SidecarManager, SidecarTranscriber};
 use crate::state::RecordingEvent;
 
@@ -12,6 +13,9 @@ use crate::state::RecordingEvent;
 pub trait AudioCapture: Send + Sync {
     fn start(&self) -> Result<(), String>;
     fn stop(&self) -> Result<(), String>;
+    fn cancel(&self) -> Result<(), String> {
+        self.stop()
+    }
 }
 
 impl AudioCapture for Recorder {
@@ -21,6 +25,10 @@ impl AudioCapture for Recorder {
 
     fn stop(&self) -> Result<(), String> {
         Recorder::stop(self).map_err(|e| e.to_string())
+    }
+
+    fn cancel(&self) -> Result<(), String> {
+        Recorder::cancel(self).map_err(|e| e.to_string())
     }
 }
 
@@ -89,6 +97,58 @@ pub fn stop_recording(recorder: &impl AudioCapture, sink: &dyn EventSink) -> Res
     Ok(())
 }
 
+/// Stops capture without flushing the final chunk, cancels pending utterance transcripts, and emits cancel events.
+pub fn cancel_recording(
+    recorder: &impl AudioCapture,
+    sink: &dyn EventSink,
+    gate: &UtteranceGate,
+) -> Result<(), String> {
+    gate.cancel_current();
+    recorder.cancel()?;
+    // Advance again after capture stops so any chunk concurrently popped by the forwarder is dropped.
+    gate.cancel_current();
+    sink.emit_recording(RecordingEvent { active: false });
+    sink.emit_recording_cancelled();
+    Ok(())
+}
+
+/// Reads chunks from `rx` and forwards each chunk at 16 kHz, skipping chunks from cancelled epochs.
+pub fn forward_chunks_with_gate<T: ChunkTranscriber + ?Sized>(
+    rx: Receiver<AudioChunk>,
+    transcriber: &T,
+    gate: &UtteranceGate,
+) {
+    while let Ok(chunk) = rx.recv() {
+        let id = gate.stamp_chunk_id(chunk.seq);
+        if gate.is_cancelled(id) {
+            continue;
+        }
+        if let Err(err) = transcriber.transcribe_chunk(
+            id,
+            &chunk.samples,
+            TARGET_SAMPLE_RATE,
+            chunk.is_final,
+        ) {
+            eprintln!(
+                "[whisperkey] failed to forward audio chunk {}: {err}",
+                chunk.seq
+            );
+        }
+    }
+}
+
+/// Spawns the background thread forwarding `wk_audio::Recorder` chunks to the inference sidecar with cancellation gating.
+pub fn spawn_chunk_forwarder_with_gate<T: ChunkTranscriber + 'static>(
+    rx: Receiver<AudioChunk>,
+    transcriber: T,
+    gate: std::sync::Arc<UtteranceGate>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("wk-audio-forwarder".to_string())
+        .spawn(move || forward_chunks_with_gate(rx, &transcriber, &gate))
+        .expect("failed to spawn audio chunk forwarder thread")
+}
+
 /// Reads chunks from `rx` and forwards each chunk at 16 kHz with its `seq` and `is_final` flag.
 pub fn forward_chunks<T: ChunkTranscriber + ?Sized>(rx: Receiver<AudioChunk>, transcriber: &T) {
     while let Ok(chunk) = rx.recv() {
@@ -128,6 +188,7 @@ mod tests {
     struct FakeCapture {
         start_calls: AtomicUsize,
         stop_calls: AtomicUsize,
+        cancel_calls: AtomicUsize,
         fail_start: Option<String>,
         fail_stop: Option<String>,
     }
@@ -137,6 +198,7 @@ mod tests {
             Self {
                 start_calls: AtomicUsize::new(0),
                 stop_calls: AtomicUsize::new(0),
+                cancel_calls: AtomicUsize::new(0),
                 fail_start: None,
                 fail_stop: None,
             }
@@ -157,6 +219,11 @@ mod tests {
             if let Some(err) = &self.fail_stop {
                 return Err(err.clone());
             }
+            Ok(())
+        }
+
+        fn cancel(&self) -> Result<(), String> {
+            self.cancel_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -211,6 +278,7 @@ mod tests {
     #[derive(Default)]
     struct FakeSink {
         recording_events: Mutex<Vec<RecordingEvent>>,
+        cancelled_count: AtomicUsize,
     }
 
     impl EventSink for FakeSink {
@@ -218,6 +286,9 @@ mod tests {
         fn emit_transcript(&self, _event: TranscriptEvent) {}
         fn emit_recording(&self, event: RecordingEvent) {
             self.recording_events.lock().unwrap().push(event);
+        }
+        fn emit_recording_cancelled(&self) {
+            self.cancelled_count.fetch_add(1, Ordering::SeqCst);
         }
         fn log_stderr(&self, _line: &str) {}
     }
@@ -321,5 +392,32 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn cancel_recording_calls_capture_cancel_emits_inactive_and_cancelled_and_invalidates_epoch() {
+        let capture = FakeCapture::new();
+        let engine = FakeTranscriber::new(true);
+        let sink = FakeSink::default();
+        let gate = UtteranceGate::new();
+
+        start_recording(&capture, &engine, &sink).unwrap();
+        let prior_id = gate.stamp_chunk_id(3);
+
+        cancel_recording(&capture, &sink, &gate).expect("cancel_recording should succeed");
+
+        assert_eq!(capture.cancel_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(capture.stop_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *sink.recording_events.lock().unwrap(),
+            vec![
+                RecordingEvent { active: true },
+                RecordingEvent { active: false },
+            ]
+        );
+        assert_eq!(sink.cancelled_count.load(Ordering::SeqCst), 1);
+        assert!(gate.is_cancelled(prior_id));
+        let next_id = gate.stamp_chunk_id(0);
+        assert!(!gate.is_cancelled(next_id));
     }
 }

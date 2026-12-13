@@ -263,6 +263,7 @@ fn real_gpu_transcribe_and_game_mode_vram_release() {
             binary_path: Some(bin_path),
             extra_args: Vec::new(),
             model_path: Some(model_path),
+            ..SidecarConfig::default()
         },
     );
 

@@ -28,3 +28,45 @@ export interface TranscriptEntry {
   inferenceMs?: number;
   receivedAt: string;
 }
+
+export interface HotkeysConfig {
+  ptt: string;
+  toggle: string | string[];
+  load_model_key: string;
+  cancel: string;
+}
+
+export interface WhispeRRustConfig {
+  app: {
+    first_run: boolean;
+  };
+  model: {
+    name: string;
+    device: string;
+  };
+  audio: {
+    device: string;
+    sample_rate: number;
+    channels: number;
+    dtype: string;
+    queue_maxsize: number;
+    notification_sounds: boolean;
+  };
+  hotkeys: HotkeysConfig;
+  overlay: {
+    enabled: boolean;
+    position: string;
+    opacity: number;
+    font_size: number;
+  };
+  transcription: {
+    language: string;
+    prompt: string;
+    min_duration: number;
+    max_duration: number;
+    threads: number;
+    beam_size: number;
+    suppress_non_speech: boolean;
+    vad: boolean;
+  };
+}
