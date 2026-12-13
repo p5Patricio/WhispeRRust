@@ -32,7 +32,7 @@ Branch: one feature branch per unit off local `main`, fast-forwarded into local 
 | T1 | S1, S2 | Antigravity agents 8+9 (config + hotkey wiring) | done, live test pending | a333296, 4f3fd5a |
 | T2 | S3, S4 | Antigravity (sounds + history) | pending | — |
 | T3 | S5 | Antigravity (model management) | pending | — |
-| T4 | S6 | Antigravity (tray) | pending | — |
+| T4 | S6 | Antigravity agent 10 (tray) | done, live test pending | 666a535 |
 | T5 | S7 | Antigravity (overlay window) | pending | — |
 | T6 | S8 | Antigravity (settings + onboarding + autostart) | pending | — |
 | T7 | S9 | Antigravity (updater) | blocked on D2 | — |
@@ -45,3 +45,4 @@ Order: T1 first, because every other unit reads config. Then T2-T5, then T6, bec
 - **L2 (mapping evidence):** an explorer mapped `whisperkey/` (config, models, tray, overlay, settings, onboarding, sounds, history, updater) with path:line evidence. Specs above are taken from it.
 - **L3 (2026-12-12, user decision on D1, verbatim):** "Own file + import".
 - **L4 (2026-12-12, T1 evidence):** Agent 8 implemented S1+S2 (a333296). An independent verifier found no blockers and 9 advisories; agent 9 fixed 7 of them (4f3fd5a): extra key names (caps_lock, num_lock, arrows, print_screen, menu), hotkey parse validation with per-key fallback on import, startup errors surfaced via `get_startup_errors`, repaired invalid own config after backup, cancel gate per epoch (no longer drops earlier utterances), production-time chunk epoch, cancel failure fallback. Parent re-ran `cargo test --workspace`: 73 + 7 + 9 + 5 + 11 passed, 1 GPU test ignored. Installer built: `WhispeRRust_0.1.0_x64-setup.exe`. Open follow-ups: lone-modifier PTT ("ctrl", "alt") needs a low-level keyboard hook, because global shortcuts cannot register a modifier alone; key auto-repeat after Esc while PTT is held needs a live check. The user's Python config sets `ptt = "f7"`, so the import makes WhispeRRust use F7.
+- **L5 (2026-12-13, user report, verbatim):** "El instalador funciono correctamente, pero todavia no veo el icono de la aplicacion en la bandeja de windows". T1 fast-forwarded into local `main`; T4 (tray) pulled ahead. Agent 10 added `tray.rs` (status mapping + menu model, 11 unit tests), status-driven updates from `TauriEventSink::emit_status`, hide-to-tray on close, and shared helpers `load_engine` / `enable_game_mode` / `show_main_window` used by both commands and the tray. Parent re-ran `cargo test --workspace`: 84 + 7 + 9 + 5 + 11 passed. Installer rebuilt.
