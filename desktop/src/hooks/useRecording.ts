@@ -123,6 +123,11 @@ export function useRecording({
         } else {
           unlistenHotkeyError = unlistenError;
         }
+
+        const startupErrors = await invoke<string[]>("get_startup_errors");
+        if (!cancelled && Array.isArray(startupErrors) && startupErrors.length > 0) {
+          setRecordingError((prev) => prev ?? startupErrors.join("\n"));
+        }
       } catch {
         // Ignore event registration failure outside Tauri runtime.
       }

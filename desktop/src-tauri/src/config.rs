@@ -286,6 +286,7 @@ fn validate_ptt(ptt: &str) -> Result<(), String> {
             "hotkeys.ptt must be a non-empty string, got '{ptt}'"
         ));
     }
+    crate::hotkeys::validate_shortcut(ptt).map_err(|e| format!("hotkeys.ptt: {e}"))?;
     Ok(())
 }
 
@@ -322,7 +323,23 @@ fn validate_toggle(toggle: &ToggleKey) -> Result<(), String> {
             }
         }
     }
+    crate::hotkeys::validate_toggle_shortcut(toggle).map_err(|e| format!("hotkeys.toggle: {e}"))?;
     Ok(())
+}
+
+fn validate_cancel(cancel: &str) -> Result<(), String> {
+    if cancel.trim().is_empty() {
+        return Ok(());
+    }
+    crate::hotkeys::validate_shortcut(cancel).map_err(|e| format!("hotkeys.cancel: {e}"))
+}
+
+fn validate_load_model_key(load_model_key: &str) -> Result<(), String> {
+    if load_model_key.trim().is_empty() {
+        return Ok(());
+    }
+    crate::hotkeys::validate_shortcut(load_model_key)
+        .map_err(|e| format!("hotkeys.load_model_key: {e}"))
 }
 
 /// Validates all configuration values using the Python WhisperKey rules.
@@ -339,6 +356,8 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
     validate_overlay_opacity(config.overlay.opacity)?;
     validate_ptt(&config.hotkeys.ptt)?;
     validate_toggle(&config.hotkeys.toggle)?;
+    validate_cancel(&config.hotkeys.cancel)?;
+    validate_load_model_key(&config.hotkeys.load_model_key)?;
     Ok(())
 }
 
@@ -516,9 +535,9 @@ fn unix_timestamp_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn backup_bad_config(path: &Path) {
+fn backup_bad_config(path: &Path) -> bool {
     let Some(parent) = path.parent() else {
-        return;
+        return false;
     };
     let ts = unix_timestamp_secs();
     let mut candidate = parent.join(format!("config.toml.bak-{ts}"));
@@ -528,15 +547,34 @@ fn backup_bad_config(path: &Path) {
         suffix += 1;
     }
     match fs::copy(path, &candidate) {
-        Ok(_) => eprintln!(
-            "[whisperkey] warning: backed up invalid config to '{}'",
-            candidate.display()
-        ),
-        Err(err) => eprintln!(
-            "[whisperkey] warning: failed to back up invalid config '{}': {err}",
-            path.display()
-        ),
+        Ok(_) => {
+            eprintln!(
+                "[whisperkey] warning: backed up invalid config to '{}'",
+                candidate.display()
+            );
+            true
+        }
+        Err(err) => {
+            eprintln!(
+                "[whisperkey] warning: failed to back up invalid config '{}': {err}",
+                path.display()
+            );
+            false
+        }
     }
+}
+
+fn recover_invalid_own_config(path: &Path) -> Config {
+    let defaults = Config::default();
+    if backup_bad_config(path) {
+        if let Err(err) = write_config_to(path, &defaults) {
+            eprintln!(
+                "[whisperkey] warning: failed to write default config '{}': {err}",
+                path.display()
+            );
+        }
+    }
+    defaults
 }
 
 fn deep_merge_tables(base: &mut toml::Table, override_table: &toml::Table) {
@@ -726,7 +764,7 @@ fn import_python_table(root: &toml::Table) -> Config {
         "load_model_key",
         &mut cfg.hotkeys.load_model_key,
         |v| v.as_str().map(str::to_string),
-        |_| Ok(()),
+        |v| validate_load_model_key(v),
     );
     import_key_or_default(
         hotkeys_tbl,
@@ -734,7 +772,7 @@ fn import_python_table(root: &toml::Table) -> Config {
         "cancel",
         &mut cfg.hotkeys.cancel,
         |v| v.as_str().map(str::to_string),
-        |_| Ok(()),
+        |v| validate_cancel(v),
     );
 
     let overlay_tbl = extract_table(root, "overlay");
@@ -851,8 +889,7 @@ pub fn load_config_from(base_dir: &Path) -> Config {
                     "[whisperkey] warning: failed to read '{}': {err}; using default config",
                     whispe_path.display()
                 );
-                backup_bad_config(&whispe_path);
-                return Config::default();
+                return recover_invalid_own_config(&whispe_path);
             }
         };
 
@@ -863,8 +900,7 @@ pub fn load_config_from(base_dir: &Path) -> Config {
                     "[whisperkey] warning: invalid config '{}': {err}; using default config",
                     whispe_path.display()
                 );
-                backup_bad_config(&whispe_path);
-                Config::default()
+                recover_invalid_own_config(&whispe_path)
             }
         };
     }
@@ -1100,11 +1136,9 @@ ptt = "f8"
 
         let loaded = load_config_from(tmp.path());
         assert_eq!(loaded, Config::default());
-        assert_eq!(
-            fs::read(&target).unwrap(),
-            bad_bytes,
-            "original corrupt file must never be overwritten or deleted"
-        );
+        let rewritten: Config = toml::from_str(&fs::read_to_string(&target).unwrap())
+            .expect("defaults must replace corrupt config after backup");
+        assert_eq!(rewritten, Config::default());
 
         let backups: Vec<_> = fs::read_dir(target.parent().unwrap())
             .unwrap()
@@ -1129,7 +1163,9 @@ ptt = "f8"
 
         let loaded = load_config_from(tmp.path());
         assert_eq!(loaded, Config::default());
-        assert_eq!(fs::read(&target).unwrap(), bad_bytes);
+        let rewritten: Config = toml::from_str(&fs::read_to_string(&target).unwrap())
+            .expect("defaults must replace invalid config after backup");
+        assert_eq!(rewritten, Config::default());
 
         let backups: Vec<_> = fs::read_dir(target.parent().unwrap())
             .unwrap()
@@ -1232,5 +1268,166 @@ beam_size = 0
         write_config_to(&rs_path, &cfg).expect("write_config_to should succeed");
         let reloaded = load_config_from(tmp.path());
         assert_eq!(reloaded.audio.device, "USB Condenser Mic");
+    }
+
+    #[test]
+    fn validation_rejects_unparsable_and_lone_modifier_hotkeys() {
+        for bad_ptt in ["banana", "ctrl", "ctrl+unknown"] {
+            let mut cfg = Config::default();
+            cfg.hotkeys.ptt = bad_ptt.to_string();
+            let err = validate_config(&cfg)
+                .expect_err(&format!("ptt='{bad_ptt}' should fail validation"));
+            assert!(err.contains("hotkeys.ptt"), "err: {err}");
+        }
+
+        for bad_toggle in [
+            ToggleKey::Single("banana".to_string()),
+            ToggleKey::Single("alt".to_string()),
+            ToggleKey::Combo(vec!["ctrl".to_string(), "shift".to_string()]),
+            ToggleKey::Combo(vec!["ctrl".to_string(), "banana".to_string()]),
+        ] {
+            let mut cfg = Config::default();
+            cfg.hotkeys.toggle = bad_toggle.clone();
+            let err = validate_config(&cfg)
+                .expect_err(&format!("toggle={bad_toggle:?} should fail validation"));
+            assert!(err.contains("hotkeys.toggle"), "err: {err}");
+        }
+
+        for bad_cancel in ["not_a_key", "shift"] {
+            let mut cfg = Config::default();
+            cfg.hotkeys.cancel = bad_cancel.to_string();
+            let err = validate_config(&cfg)
+                .expect_err(&format!("cancel='{bad_cancel}' should fail validation"));
+            assert!(err.contains("hotkeys.cancel"), "err: {err}");
+        }
+
+        for bad_load in ["not_a_key", "win"] {
+            let mut cfg = Config::default();
+            cfg.hotkeys.load_model_key = bad_load.to_string();
+            let err = validate_config(&cfg)
+                .expect_err(&format!("load_model_key='{bad_load}' should fail validation"));
+            assert!(err.contains("hotkeys.load_model_key"), "err: {err}");
+        }
+
+        // Empty cancel and load_model_key mean disabled and must remain valid.
+        let mut cfg = Config::default();
+        cfg.hotkeys.cancel = String::new();
+        cfg.hotkeys.load_model_key = String::new();
+        validate_config(&cfg).expect("empty cancel and load_model_key should be accepted");
+    }
+
+    #[test]
+    fn python_import_falls_back_per_key_for_unparsable_hotkeys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let py_path = python_config_path_in(tmp.path());
+        fs::create_dir_all(py_path.parent().unwrap()).unwrap();
+        fs::write(
+            &py_path,
+            r#"
+[hotkeys]
+ptt = "ctrl"
+toggle = "caps_lock"
+cancel = "bogus_key"
+load_model_key = "pause"
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_config_from(tmp.path());
+        let defaults = Config::default();
+        assert_eq!(loaded.hotkeys.ptt, defaults.hotkeys.ptt);
+        assert_eq!(loaded.hotkeys.cancel, defaults.hotkeys.cancel);
+        assert_eq!(
+            loaded.hotkeys.toggle,
+            ToggleKey::Single("caps_lock".to_string())
+        );
+        assert_eq!(loaded.hotkeys.load_model_key, "pause");
+
+        // Also verify unparsable toggle & load_model_key fall back per-key while keeping valid ptt & cancel.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let py_path2 = python_config_path_in(tmp2.path());
+        fs::create_dir_all(py_path2.parent().unwrap()).unwrap();
+        fs::write(
+            &py_path2,
+            r#"
+[hotkeys]
+ptt = "scroll_lock"
+toggle = "banana"
+cancel = ""
+load_model_key = "shift"
+"#,
+        )
+        .unwrap();
+
+        let loaded2 = load_config_from(tmp2.path());
+        assert_eq!(loaded2.hotkeys.ptt, "scroll_lock");
+        assert_eq!(loaded2.hotkeys.toggle, defaults.hotkeys.toggle);
+        assert_eq!(loaded2.hotkeys.cancel, "");
+        assert_eq!(
+            loaded2.hotkeys.load_model_key,
+            defaults.hotkeys.load_model_key
+        );
+    }
+
+    #[test]
+    fn own_config_with_unparsable_hotkey_is_backed_up_and_defaults_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = config_path_in(tmp.path());
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "[hotkeys]\nptt = \"ctrl\"\n").unwrap();
+
+        let loaded = load_config_from(tmp.path());
+        assert_eq!(loaded, Config::default());
+
+        let backups: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.toml.bak-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected backup of invalid own config");
+    }
+
+    #[test]
+    fn invalid_own_config_writes_defaults_after_backup_so_next_launch_creates_no_second_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = config_path_in(tmp.path());
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let bad_bytes = b"[hotkeys]\nptt = \"ctrl\"\n";
+        fs::write(&target, bad_bytes).unwrap();
+
+        let first_loaded = load_config_from(tmp.path());
+        assert_eq!(first_loaded, Config::default());
+
+        let count_backups = || {
+            fs::read_dir(target.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("config.toml.bak-")
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let backups_after_first = count_backups();
+        assert_eq!(backups_after_first.len(), 1, "expected one backup on first launch");
+        assert_eq!(fs::read(backups_after_first[0].path()).unwrap(), bad_bytes);
+
+        let rewritten: Config =
+            toml::from_str(&fs::read_to_string(&target).unwrap()).expect("defaults must be written");
+        assert_eq!(rewritten, Config::default());
+
+        let second_loaded = load_config_from(tmp.path());
+        assert_eq!(second_loaded, Config::default());
+        assert_eq!(
+            count_backups().len(),
+            1,
+            "second launch must not create another backup"
+        );
     }
 }

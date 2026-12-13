@@ -1,7 +1,7 @@
 //! Streaming text injection via clipboard save/poll/paste/restore on a dedicated worker thread.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -99,14 +99,20 @@ pub fn inject_segment(
     paste_result
 }
 
+#[derive(Debug, Default)]
+struct GateState {
+    current_epoch: u64,
+    cancelled_epochs: HashSet<u64>,
+}
+
 /// Coordinates utterance cancellation between audio forwarding, sidecar transcripts, and injection.
 ///
 /// Chunks stream during recording, so text already pasted before a cancel stays in the target
-/// window; any transcript of the cancelled utterance arriving after cancel is dropped here.
+/// window; any transcript of the cancelled utterance arriving after cancel is dropped here, while
+/// transcripts from earlier already-stopped utterances remain unaffected.
 #[derive(Debug, Default)]
 pub struct UtteranceGate {
-    current_epoch: AtomicU64,
-    min_accepted_epoch: AtomicU64,
+    state: Mutex<GateState>,
 }
 
 impl UtteranceGate {
@@ -115,21 +121,38 @@ impl UtteranceGate {
         Self::default()
     }
 
+    /// Starts a fresh utterance epoch and returns its identifier for production-time chunk stamping.
+    pub fn begin_utterance(&self) -> u64 {
+        let mut guard = self.state.lock().expect("utterance gate mutex poisoned");
+        guard.current_epoch = guard.current_epoch.wrapping_add(1);
+        guard.current_epoch
+    }
+
+    /// Encodes `(epoch, seq)` into a single 64-bit chunk/transcript identifier.
+    pub fn encode_chunk_id(epoch: u64, seq: u64) -> u64 {
+        (epoch << 32) | (seq & 0xFFFF_FFFF)
+    }
+
     /// Stamps a chunk sequence number with the active utterance epoch in the upper 32 bits.
     pub fn stamp_chunk_id(&self, seq: u64) -> u64 {
-        let epoch = self.current_epoch.load(Ordering::Acquire);
-        (epoch << 32) | (seq & 0xFFFF_FFFF)
+        let guard = self.state.lock().expect("utterance gate mutex poisoned");
+        Self::encode_chunk_id(guard.current_epoch, seq)
     }
 
     /// Returns `true` when `chunk_id` belongs to a cancelled utterance epoch.
     pub fn is_cancelled(&self, chunk_id: u64) -> bool {
-        (chunk_id >> 32) < self.min_accepted_epoch.load(Ordering::Acquire)
+        let epoch = chunk_id >> 32;
+        let guard = self.state.lock().expect("utterance gate mutex poisoned");
+        guard.cancelled_epochs.contains(&epoch)
     }
 
-    /// Advances the active epoch so in-flight chunks and transcripts from the current utterance drop.
-    pub fn cancel_current(&self) {
-        let next = self.current_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        self.min_accepted_epoch.fetch_max(next, Ordering::AcqRel);
+    /// Invalidates only the active utterance epoch and advances to a new epoch.
+    pub fn cancel_current(&self) -> u64 {
+        let mut guard = self.state.lock().expect("utterance gate mutex poisoned");
+        let cancelled = guard.current_epoch;
+        guard.cancelled_epochs.insert(cancelled);
+        guard.current_epoch = guard.current_epoch.wrapping_add(1);
+        cancelled
     }
 }
 
@@ -181,11 +204,13 @@ pub fn run_injection_loop_with_gate(
     let mut joiner = UtteranceJoiner::new();
     let mut last_epoch = 0u64;
     while let Ok(event) = rx.recv() {
+        let epoch = event.id >> 32;
         if gate.is_cancelled(event.id) {
-            joiner.reset();
+            if epoch == last_epoch {
+                joiner.reset();
+            }
             continue;
         }
-        let epoch = event.id >> 32;
         if epoch != last_epoch {
             joiner.reset();
             last_epoch = epoch;
@@ -811,6 +836,80 @@ mod tests {
 
         run_injection_loop_with_gate(rx, &mut clipboard, &mut paste, &mut clock, &gate);
         assert_eq!(paste.pasted, vec!["Fresh"]);
+        assert_eq!(snapshot.lock().unwrap().as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn cancel_discards_only_current_utterance_and_keeps_earlier_stopped_utterance() {
+        struct RecordingClipboard {
+            snapshot: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Clipboard for RecordingClipboard {
+            fn get_text(&mut self) -> Option<String> {
+                self.snapshot.lock().unwrap().clone()
+            }
+
+            fn set_text(&mut self, text: &str) -> Result<(), InjectionError> {
+                *self.snapshot.lock().unwrap() = Some(text.to_string());
+                Ok(())
+            }
+        }
+
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let snapshot = Arc::new(Mutex::new(Some("keep".to_string())));
+        let mut clipboard = RecordingClipboard {
+            snapshot: Arc::clone(&snapshot),
+        };
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        paste.clipboard_snapshot = Arc::clone(&snapshot);
+        let mut clock = FakeClock::new(ops);
+
+        let gate = UtteranceGate::new();
+
+        // Utterance 1 stops normally and is still being transcribed.
+        let e1 = gate.begin_utterance();
+        let id_e1 = UtteranceGate::encode_chunk_id(e1, 0);
+
+        // Utterance 2 starts, then user cancels it.
+        let e2 = gate.begin_utterance();
+        let id_e2 = UtteranceGate::encode_chunk_id(e2, 0);
+        gate.cancel_current();
+
+        // Utterance 3 starts afterwards.
+        let e3 = gate.begin_utterance();
+        let id_e3 = UtteranceGate::encode_chunk_id(e3, 0);
+
+        assert!(!gate.is_cancelled(id_e1), "earlier stopped utterance must not be cancelled");
+        assert!(gate.is_cancelled(id_e2), "cancelled utterance must be dropped");
+        assert!(!gate.is_cancelled(id_e3), "new utterance must not be cancelled");
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(TranscriptEvent {
+            id: id_e1,
+            text: "Earlier".to_string(),
+            inference_ms: 10,
+            is_final: true,
+        })
+        .unwrap();
+        tx.send(TranscriptEvent {
+            id: id_e2,
+            text: "Cancelled".to_string(),
+            inference_ms: 10,
+            is_final: true,
+        })
+        .unwrap();
+        tx.send(TranscriptEvent {
+            id: id_e3,
+            text: "Next".to_string(),
+            inference_ms: 10,
+            is_final: true,
+        })
+        .unwrap();
+        drop(tx);
+
+        run_injection_loop_with_gate(rx, &mut clipboard, &mut paste, &mut clock, &gate);
+        assert_eq!(paste.pasted, vec!["Earlier", "Next"]);
         assert_eq!(snapshot.lock().unwrap().as_deref(), Some("keep"));
     }
 }

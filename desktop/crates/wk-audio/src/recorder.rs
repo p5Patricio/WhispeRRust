@@ -23,7 +23,10 @@ const WORKER_IDLE_POLL: Duration = Duration::from_millis(5);
 const DRAIN_BATCH_LIMIT: usize = 512;
 
 enum WorkerCommand {
-    Start(Sender<Result<()>>),
+    Start {
+        epoch: u64,
+        reply: Sender<Result<()>>,
+    },
     Stop(Sender<Result<()>>),
     Cancel(Sender<Result<()>>),
     Shutdown,
@@ -84,11 +87,19 @@ impl Recorder {
         })
     }
 
-    /// Starts microphone capture and chunk emission.
+    /// Starts microphone capture and chunk emission stamped with epoch 0.
     pub fn start(&self) -> Result<()> {
+        self.start_with_epoch(0)
+    }
+
+    /// Starts microphone capture and chunk emission, stamping emitted chunks with `epoch`.
+    pub fn start_with_epoch(&self, epoch: u64) -> Result<()> {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         self.cmd_tx
-            .send(WorkerCommand::Start(reply_tx))
+            .send(WorkerCommand::Start {
+                epoch,
+                reply: reply_tx,
+            })
             .map_err(|_| AudioError::WorkerUnavailable)?;
         reply_rx.recv().map_err(|_| AudioError::WorkerUnavailable)?
     }
@@ -108,9 +119,7 @@ impl Recorder {
         self.cmd_tx
             .send(WorkerCommand::Cancel(reply_tx))
             .map_err(|_| AudioError::WorkerUnavailable)?;
-        reply_rx.recv().map_err(|_| AudioError::WorkerUnavailable)??;
-        while self.chunk_rx.try_recv().is_ok() {}
-        Ok(())
+        reply_rx.recv().map_err(|_| AudioError::WorkerUnavailable)?
     }
 
     /// Returns a receiver handle for outgoing [`AudioChunk`] values.
@@ -217,7 +226,7 @@ fn handle_command(
     is_recording: &Arc<AtomicBool>,
 ) -> bool {
     match cmd {
-        WorkerCommand::Start(reply) => {
+        WorkerCommand::Start { epoch, reply } => {
             if active.is_some() {
                 let _ = reply.send(Ok(()));
                 return true;
@@ -232,7 +241,7 @@ fn handle_command(
             match res {
                 Ok((capture, ring)) => {
                     let resampler = LinearResampler::new(capture.sample_rate, TARGET_SAMPLE_RATE);
-                    let chunker = AudioChunker::new(ChunkerConfig::from(config));
+                    let chunker = AudioChunker::with_epoch(ChunkerConfig::from(config), epoch);
                     let baseline_drops = ring.dropped_samples();
                     *active = Some(ActiveSession {
                         capture,

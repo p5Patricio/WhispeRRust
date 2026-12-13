@@ -7,11 +7,14 @@ use wk_audio::{AudioChunk, Recorder, TARGET_SAMPLE_RATE};
 
 use crate::injection::UtteranceGate;
 use crate::sidecar::{EventSink, SidecarError, SidecarManager, SidecarTranscriber};
-use crate::state::RecordingEvent;
+use crate::state::{HotkeyErrorEvent, RecordingEvent};
 
 /// Abstraction over microphone capture so command handlers can be unit tested without hardware.
 pub trait AudioCapture: Send + Sync {
     fn start(&self) -> Result<(), String>;
+    fn start_with_epoch(&self, _epoch: u64) -> Result<(), String> {
+        self.start()
+    }
     fn stop(&self) -> Result<(), String>;
     fn cancel(&self) -> Result<(), String> {
         self.stop()
@@ -21,6 +24,10 @@ pub trait AudioCapture: Send + Sync {
 impl AudioCapture for Recorder {
     fn start(&self) -> Result<(), String> {
         Recorder::start(self).map_err(|e| e.to_string())
+    }
+
+    fn start_with_epoch(&self, epoch: u64) -> Result<(), String> {
+        Recorder::start_with_epoch(self, epoch).map_err(|e| e.to_string())
     }
 
     fn stop(&self) -> Result<(), String> {
@@ -81,11 +88,13 @@ pub fn start_recording(
     recorder: &impl AudioCapture,
     engine: &impl ChunkTranscriber,
     sink: &dyn EventSink,
+    gate: &UtteranceGate,
 ) -> Result<(), String> {
     if !engine.is_ready() {
         return Err("Cannot start recording: inference engine is not ready.".to_string());
     }
-    recorder.start()?;
+    let epoch = gate.begin_utterance();
+    recorder.start_with_epoch(epoch)?;
     sink.emit_recording(RecordingEvent { active: true });
     Ok(())
 }
@@ -97,19 +106,38 @@ pub fn stop_recording(recorder: &impl AudioCapture, sink: &dyn EventSink) -> Res
     Ok(())
 }
 
-/// Stops capture without flushing the final chunk, cancels pending utterance transcripts, and emits cancel events.
+/// Stops capture without flushing the final chunk, cancels only the active utterance epoch, and emits cancel events.
 pub fn cancel_recording(
     recorder: &impl AudioCapture,
     sink: &dyn EventSink,
     gate: &UtteranceGate,
 ) -> Result<(), String> {
+    // Mark the active utterance epoch cancelled before stopping capture; chunks are stamped at
+    // production time in the audio chunker, so any in-flight chunk received before cancel is
+    // guaranteed to carry the cancelled epoch rather than the next epoch.
     gate.cancel_current();
-    recorder.cancel()?;
-    // Advance again after capture stops so any chunk concurrently popped by the forwarder is dropped.
-    gate.cancel_current();
-    sink.emit_recording(RecordingEvent { active: false });
-    sink.emit_recording_cancelled();
-    Ok(())
+    match recorder.cancel() {
+        Ok(()) => {
+            sink.emit_recording(RecordingEvent { active: false });
+            sink.emit_recording_cancelled();
+            Ok(())
+        }
+        Err(cancel_err) => {
+            let message = match recorder.stop() {
+                Ok(()) => format!(
+                    "Failed to cancel recording ({cancel_err}); stopped capture as fallback."
+                ),
+                Err(stop_err) => format!(
+                    "Failed to cancel recording ({cancel_err}); fallback stop also failed ({stop_err})."
+                ),
+            };
+            sink.emit_recording(RecordingEvent { active: false });
+            sink.emit_hotkey_error(HotkeyErrorEvent {
+                message: message.clone(),
+            });
+            Err(message)
+        }
+    }
 }
 
 /// Reads chunks from `rx` and forwards each chunk at 16 kHz, skipping chunks from cancelled epochs.
@@ -119,7 +147,7 @@ pub fn forward_chunks_with_gate<T: ChunkTranscriber + ?Sized>(
     gate: &UtteranceGate,
 ) {
     while let Ok(chunk) = rx.recv() {
-        let id = gate.stamp_chunk_id(chunk.seq);
+        let id = UtteranceGate::encode_chunk_id(chunk.epoch, chunk.seq);
         if gate.is_cancelled(id) {
             continue;
         }
@@ -191,6 +219,7 @@ mod tests {
         cancel_calls: AtomicUsize,
         fail_start: Option<String>,
         fail_stop: Option<String>,
+        fail_cancel: Option<String>,
     }
 
     impl FakeCapture {
@@ -201,6 +230,7 @@ mod tests {
                 cancel_calls: AtomicUsize::new(0),
                 fail_start: None,
                 fail_stop: None,
+                fail_cancel: None,
             }
         }
     }
@@ -224,6 +254,9 @@ mod tests {
 
         fn cancel(&self) -> Result<(), String> {
             self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(err) = &self.fail_cancel {
+                return Err(err.clone());
+            }
             Ok(())
         }
     }
@@ -279,6 +312,7 @@ mod tests {
     struct FakeSink {
         recording_events: Mutex<Vec<RecordingEvent>>,
         cancelled_count: AtomicUsize,
+        hotkey_errors: Mutex<Vec<HotkeyErrorEvent>>,
     }
 
     impl EventSink for FakeSink {
@@ -290,6 +324,9 @@ mod tests {
         fn emit_recording_cancelled(&self) {
             self.cancelled_count.fetch_add(1, Ordering::SeqCst);
         }
+        fn emit_hotkey_error(&self, event: HotkeyErrorEvent) {
+            self.hotkey_errors.lock().unwrap().push(event);
+        }
         fn log_stderr(&self, _line: &str) {}
     }
 
@@ -298,8 +335,9 @@ mod tests {
         let capture = FakeCapture::new();
         let engine = FakeTranscriber::new(false);
         let sink = FakeSink::default();
+        let gate = UtteranceGate::new();
 
-        let err = start_recording(&capture, &engine, &sink)
+        let err = start_recording(&capture, &engine, &sink, &gate)
             .expect_err("recording_start must fail when engine is not ready");
         assert!(
             err.to_lowercase().contains("not ready"),
@@ -314,8 +352,9 @@ mod tests {
         let capture = FakeCapture::new();
         let engine = FakeTranscriber::new(true);
         let sink = FakeSink::default();
+        let gate = UtteranceGate::new();
 
-        start_recording(&capture, &engine, &sink).expect("start_recording should succeed");
+        start_recording(&capture, &engine, &sink, &gate).expect("start_recording should succeed");
         stop_recording(&capture, &sink).expect("stop_recording should succeed");
 
         assert_eq!(capture.start_calls.load(Ordering::SeqCst), 1);
@@ -335,8 +374,9 @@ mod tests {
         capture.fail_start = Some("no input device".to_string());
         let engine = FakeTranscriber::new(true);
         let sink = FakeSink::default();
+        let gate = UtteranceGate::new();
 
-        let err = start_recording(&capture, &engine, &sink)
+        let err = start_recording(&capture, &engine, &sink, &gate)
             .expect_err("start_recording should propagate capture failure");
         assert!(err.contains("no input device"));
         assert!(sink.recording_events.lock().unwrap().is_empty());
@@ -346,18 +386,21 @@ mod tests {
     fn forwarder_sends_each_chunk_with_seq_16khz_and_is_final() {
         let (tx, rx) = crossbeam_channel::bounded(8);
         tx.send(AudioChunk {
+            epoch: 0,
             seq: 0,
             samples: vec![0.1, 0.2],
             is_final: false,
         })
         .unwrap();
         tx.send(AudioChunk {
+            epoch: 0,
             seq: 1,
             samples: vec![-0.3, 0.4, 0.5],
             is_final: false,
         })
         .unwrap();
         tx.send(AudioChunk {
+            epoch: 0,
             seq: 2,
             samples: vec![0.6],
             is_final: true,
@@ -401,7 +444,7 @@ mod tests {
         let sink = FakeSink::default();
         let gate = UtteranceGate::new();
 
-        start_recording(&capture, &engine, &sink).unwrap();
+        start_recording(&capture, &engine, &sink, &gate).unwrap();
         let prior_id = gate.stamp_chunk_id(3);
 
         cancel_recording(&capture, &sink, &gate).expect("cancel_recording should succeed");
@@ -419,5 +462,120 @@ mod tests {
         assert!(gate.is_cancelled(prior_id));
         let next_id = gate.stamp_chunk_id(0);
         assert!(!gate.is_cancelled(next_id));
+    }
+
+    #[test]
+    fn forwarder_uses_chunk_production_epoch_and_drops_chunk_received_before_cancel() {
+        let gate = UtteranceGate::new();
+        let e1 = gate.begin_utterance();
+        let e2 = gate.begin_utterance();
+
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        // Simulate an earlier already-stopped utterance chunk and an in-flight chunk from e2.
+        tx.send(AudioChunk {
+            epoch: e1,
+            seq: 0,
+            samples: vec![0.1, 0.2],
+            is_final: true,
+        })
+        .unwrap();
+        tx.send(AudioChunk {
+            epoch: e2,
+            seq: 0,
+            samples: vec![0.3, 0.4],
+            is_final: false,
+        })
+        .unwrap();
+        drop(tx);
+
+        // Cancel e2 before the forwarder stamps/processes the queued chunks.
+        gate.cancel_current();
+
+        let transcriber = FakeTranscriber::new(true);
+        forward_chunks_with_gate(rx, &transcriber, &gate);
+
+        let calls = transcriber.calls.lock().unwrap();
+        assert_eq!(
+            *calls,
+            vec![RecordedChunkCall {
+                id: UtteranceGate::encode_chunk_id(e1, 0),
+                samples: vec![0.1, 0.2],
+                sample_rate: TARGET_SAMPLE_RATE,
+                is_final: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn cancel_recording_failure_emits_inactive_and_hotkey_error_and_falls_back_to_stop() {
+        let mut capture = FakeCapture::new();
+        capture.fail_cancel = Some("audio worker timeout".to_string());
+        let engine = FakeTranscriber::new(true);
+        let sink = FakeSink::default();
+        let gate = UtteranceGate::new();
+
+        start_recording(&capture, &engine, &sink, &gate).unwrap();
+        let active_id = gate.stamp_chunk_id(0);
+
+        let err = cancel_recording(&capture, &sink, &gate)
+            .expect_err("cancel_recording should return error when recorder.cancel() fails");
+        assert!(err.contains("audio worker timeout"), "err: {err}");
+        assert_eq!(capture.cancel_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            capture.stop_calls.load(Ordering::SeqCst),
+            1,
+            "fallback stop() must be called when cancel() fails"
+        );
+        assert_eq!(
+            *sink.recording_events.lock().unwrap(),
+            vec![
+                RecordingEvent { active: true },
+                RecordingEvent { active: false },
+            ]
+        );
+        assert_eq!(sink.cancelled_count.load(Ordering::SeqCst), 0);
+
+        let errors = sink.hotkey_errors.lock().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0].message.contains("audio worker timeout"),
+            "hotkey error: {:?}",
+            errors[0]
+        );
+        assert!(
+            gate.is_cancelled(active_id),
+            "active epoch must stay cancelled so any chunk flushed by fallback stop() is dropped"
+        );
+    }
+
+    #[test]
+    fn cancel_recording_when_both_cancel_and_fallback_stop_fail_includes_both_reasons() {
+        let mut capture = FakeCapture::new();
+        capture.fail_cancel = Some("cancel channel closed".to_string());
+        capture.fail_stop = Some("stop channel closed".to_string());
+        let engine = FakeTranscriber::new(true);
+        let sink = FakeSink::default();
+        let gate = UtteranceGate::new();
+
+        start_recording(&capture, &engine, &sink, &gate).unwrap();
+
+        let err = cancel_recording(&capture, &sink, &gate)
+            .expect_err("cancel_recording should return error when both cancel and stop fail");
+        assert!(err.contains("cancel channel closed"), "err: {err}");
+        assert!(err.contains("stop channel closed"), "err: {err}");
+        assert_eq!(capture.cancel_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(capture.stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *sink.recording_events.lock().unwrap(),
+            vec![
+                RecordingEvent { active: true },
+                RecordingEvent { active: false },
+            ]
+        );
+
+        let errors = sink.hotkey_errors.lock().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains("cancel channel closed"));
+        assert!(errors[0].message.contains("stop channel closed"));
     }
 }

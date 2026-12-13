@@ -213,3 +213,20 @@ fn recorder_api_send_sync_and_config_validation() {
     assert_eq!(rec.dropped_samples(), 0);
     let _rx: crossbeam_channel::Receiver<AudioChunk> = rec.chunks();
 }
+
+#[test]
+fn chunker_with_epoch_stamps_all_emitted_and_final_chunks() {
+    let mut chunker = AudioChunker::with_epoch(ChunkerConfig::default(), 7);
+    let speech = sine_wave(TARGET_SAMPLE_RATE, 400, 440.0, 0.25);
+    assert!(chunker.push_samples(&speech).is_empty());
+
+    let hangover = silence(TARGET_SAMPLE_RATE, 300);
+    let emitted = chunker.push_samples(&hangover);
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].epoch, 7);
+
+    let speech2 = sine_wave(TARGET_SAMPLE_RATE, 300, 440.0, 0.25);
+    assert!(chunker.push_samples(&speech2).is_empty());
+    let final_chunk = chunker.flush_final().expect("expected final chunk");
+    assert_eq!(final_chunk.epoch, 7);
+}

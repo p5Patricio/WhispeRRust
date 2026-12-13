@@ -46,6 +46,34 @@ pub struct HotkeyErrorEvent {
     pub message: String,
 }
 
+/// Thread-safe store of non-fatal errors encountered during application setup.
+#[derive(Debug, Default)]
+pub struct StartupErrors {
+    errors: std::sync::Mutex<Vec<String>>,
+}
+
+impl StartupErrors {
+    /// Creates an empty [`StartupErrors`] store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends an error message recorded during startup.
+    pub fn push(&self, message: String) {
+        if let Ok(mut guard) = self.errors.lock() {
+            guard.push(message);
+        }
+    }
+
+    /// Returns a snapshot of all startup error messages without draining them.
+    pub fn list(&self) -> Vec<String> {
+        self.errors
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
 /// Side effect requested by a state machine transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransitionAction {
@@ -461,5 +489,25 @@ mod tests {
         let second = sm.on_unexpected_exit(t0 + Duration::from_secs(60), "crash 2".to_string());
         assert_eq!(second, TransitionAction::Restart);
         assert_eq!(sm.state(), &EngineState::Loading);
+    }
+
+    #[test]
+    fn startup_errors_preserve_order_and_remain_non_destructive_across_reads() {
+        let store = StartupErrors::new();
+        assert!(store.list().is_empty());
+
+        store.push("first startup error".to_string());
+        store.push("second startup error".to_string());
+
+        let first_read = store.list();
+        let second_read = store.list();
+        assert_eq!(
+            first_read,
+            vec![
+                "first startup error".to_string(),
+                "second startup error".to_string(),
+            ]
+        );
+        assert_eq!(second_read, first_read);
     }
 }

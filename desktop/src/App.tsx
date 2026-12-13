@@ -82,7 +82,7 @@ export function App() {
       {activeError ? (
         <div
           role="alert"
-          className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200"
+          className="whitespace-pre-line rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200"
         >
           {activeError}
         </div>

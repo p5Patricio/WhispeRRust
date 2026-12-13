@@ -13,8 +13,8 @@ use wk_protocol::{encode_samples, read_message, write_message, ProtocolError, Re
 use crate::job::JobObject;
 use crate::resolver::{resolve_model_path, resolve_sidecar_path};
 use crate::state::{
-    EngineState, EngineStateMachine, EngineStatus, RecordingEvent, TranscriptEvent,
-    TransitionAction,
+    EngineState, EngineStateMachine, EngineStatus, HotkeyErrorEvent, RecordingEvent,
+    TranscriptEvent, TransitionAction,
 };
 
 /// Errors returned by `SidecarManager` operations.
@@ -45,6 +45,7 @@ pub trait EventSink: Send + Sync + 'static {
     fn emit_transcript(&self, event: TranscriptEvent);
     fn emit_recording(&self, event: RecordingEvent);
     fn emit_recording_cancelled(&self) {}
+    fn emit_hotkey_error(&self, _event: HotkeyErrorEvent) {}
     fn log_stderr(&self, line: &str);
 }
 

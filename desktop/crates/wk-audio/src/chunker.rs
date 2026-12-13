@@ -8,6 +8,7 @@ use crate::{
 /// Completed audio segment ready for transcription (always 16 kHz mono f32).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioChunk {
+    pub epoch: u64,
     pub seq: u64,
     pub samples: Vec<f32>,
     pub is_final: bool,
@@ -52,12 +53,18 @@ pub struct AudioChunker {
     pending_frame: Vec<f32>,
     pre_roll: VecDeque<f32>,
     speech_buf: Vec<f32>,
+    epoch: u64,
     next_seq: u64,
 }
 
 impl AudioChunker {
-    /// Creates a new [`AudioChunker`].
+    /// Creates a new [`AudioChunker`] stamped at epoch 0.
     pub fn new(config: ChunkerConfig) -> Self {
+        Self::with_epoch(config, 0)
+    }
+
+    /// Creates a new [`AudioChunker`] stamping emitted chunks with `epoch`.
+    pub fn with_epoch(config: ChunkerConfig, epoch: u64) -> Self {
         let frame_samples =
             ((u64::from(config.sample_rate) * u64::from(config.frame_ms.max(1))) / 1000) as usize;
         let max_chunk_samples =
@@ -81,6 +88,7 @@ impl AudioChunker {
             pending_frame: Vec::with_capacity(frame_samples.max(1)),
             pre_roll: VecDeque::with_capacity(pre_roll_max_samples),
             speech_buf: Vec::new(),
+            epoch,
             next_seq: 0,
         }
     }
@@ -131,6 +139,7 @@ impl AudioChunker {
         let seq = self.next_seq;
         self.next_seq += 1;
         Some(AudioChunk {
+            epoch: self.epoch,
             seq,
             samples: std::mem::take(&mut self.speech_buf),
             is_final: true,
@@ -175,6 +184,7 @@ impl AudioChunker {
                 let seq = self.next_seq;
                 self.next_seq += 1;
                 emitted.push(AudioChunk {
+                    epoch: self.epoch,
                     seq,
                     samples: std::mem::take(&mut self.speech_buf),
                     is_final: false,
@@ -209,6 +219,7 @@ impl AudioChunker {
         let seq = self.next_seq;
         self.next_seq += 1;
         emitted.push(AudioChunk {
+            epoch: self.epoch,
             seq,
             samples: std::mem::take(&mut self.speech_buf),
             is_final: false,

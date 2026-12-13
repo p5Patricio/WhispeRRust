@@ -16,7 +16,7 @@ use crate::config::{HotkeysConfig, ToggleKey};
 use crate::injection::UtteranceGate;
 use crate::recording;
 use crate::sidecar::{EventSink, SidecarTranscriber};
-use crate::state::HotkeyErrorEvent;
+use crate::state::{HotkeyErrorEvent, StartupErrors};
 
 /// Logical hotkey identifiers supported by WhispeRRust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +214,31 @@ fn parse_key_code(token: &str) -> Option<Code> {
         "pause" => Some(Code::Pause),
         "scroll_lock" | "scrolllock" => Some(Code::ScrollLock),
         "caps_lock" | "capslock" => Some(Code::CapsLock),
+        "num_lock" | "numlock" => Some(Code::NumLock),
+        "print_screen" | "printscreen" | "prtsc" | "prtscr" => Some(Code::PrintScreen),
+        "menu" | "context_menu" | "contextmenu" => Some(Code::ContextMenu),
+        "up" | "arrow_up" | "arrowup" => Some(Code::ArrowUp),
+        "down" | "arrow_down" | "arrowdown" => Some(Code::ArrowDown),
+        "left" | "arrow_left" | "arrowleft" => Some(Code::ArrowLeft),
+        "right" | "arrow_right" | "arrowright" => Some(Code::ArrowRight),
+        "numpad0" | "numpad_0" | "num0" => Some(Code::Numpad0),
+        "numpad1" | "numpad_1" | "num1" => Some(Code::Numpad1),
+        "numpad2" | "numpad_2" | "num2" => Some(Code::Numpad2),
+        "numpad3" | "numpad_3" | "num3" => Some(Code::Numpad3),
+        "numpad4" | "numpad_4" | "num4" => Some(Code::Numpad4),
+        "numpad5" | "numpad_5" | "num5" => Some(Code::Numpad5),
+        "numpad6" | "numpad_6" | "num6" => Some(Code::Numpad6),
+        "numpad7" | "numpad_7" | "num7" => Some(Code::Numpad7),
+        "numpad8" | "numpad_8" | "num8" => Some(Code::Numpad8),
+        "numpad9" | "numpad_9" | "num9" => Some(Code::Numpad9),
+        "numpad_add" | "numpadadd" => Some(Code::NumpadAdd),
+        "numpad_subtract" | "numpadsubtract" => Some(Code::NumpadSubtract),
+        "numpad_multiply" | "numpadmultiply" => Some(Code::NumpadMultiply),
+        "numpad_divide" | "numpaddivide" => Some(Code::NumpadDivide),
+        "numpad_decimal" | "numpaddecimal" => Some(Code::NumpadDecimal),
+        "numpad_enter" | "numpadenter" => Some(Code::NumpadEnter),
+        "numpad_equal" | "numpadequal" => Some(Code::NumpadEqual),
+        "numpad_comma" | "numpadcomma" => Some(Code::NumpadComma),
         "backspace" => Some(Code::Backspace),
         _ => None,
     }
@@ -234,10 +259,12 @@ where
         }
         let lower = token.to_ascii_lowercase();
         match lower.as_str() {
-            "ctrl" | "control" => mods |= Modifiers::CONTROL,
-            "shift" => mods |= Modifiers::SHIFT,
-            "alt" => mods |= Modifiers::ALT,
-            "win" | "cmd" | "super" | "meta" => mods |= Modifiers::META,
+            "ctrl" | "control" | "ctrl_l" | "ctrl_r" => mods |= Modifiers::CONTROL,
+            "shift" | "shift_l" | "shift_r" => mods |= Modifiers::SHIFT,
+            "alt" | "alt_l" | "alt_r" | "alt_gr" => mods |= Modifiers::ALT,
+            "win" | "cmd" | "super" | "meta" | "win_l" | "win_r" | "cmd_l" | "cmd_r" => {
+                mods |= Modifiers::META
+            }
             _ => match parse_key_code(&lower) {
                 Some(code) => {
                     if main_key.is_some() {
@@ -255,7 +282,9 @@ where
     }
 
     let code = main_key.ok_or_else(|| {
-        format!("invalid hotkey '{original}': missing non-modifier key")
+        format!(
+            "invalid hotkey '{original}': lone modifier keys cannot be registered as global shortcuts; combine with a non-modifier key"
+        )
     })?;
     let mods_opt = if mods.is_empty() { None } else { Some(mods) };
     Ok(Shortcut::new(mods_opt, code))
@@ -282,6 +311,46 @@ pub fn parse_toggle_shortcut(toggle: &ToggleKey) -> Result<Shortcut, String> {
             }
             let joined = keys.join("+");
             parse_tokens(keys.iter().map(String::as_str), &joined)
+        }
+    }
+}
+
+/// Validates a hotkey specification string without registering it.
+pub fn validate_shortcut(spec: &str) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        parse_shortcut(spec).map(|_| ())
+    }
+    #[cfg(not(desktop))]
+    {
+        if spec.trim().is_empty() {
+            return Err("hotkey string must not be empty".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Validates a [`ToggleKey`] specification without registering it.
+pub fn validate_toggle_shortcut(toggle: &ToggleKey) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        parse_toggle_shortcut(toggle).map(|_| ())
+    }
+    #[cfg(not(desktop))]
+    {
+        match toggle {
+            ToggleKey::Single(spec) => validate_shortcut(spec),
+            ToggleKey::Combo(keys) => {
+                if keys.is_empty() {
+                    return Err("hotkey list must not be empty".to_string());
+                }
+                for key in keys {
+                    if key.trim().is_empty() {
+                        return Err("hotkey list must contain only non-empty strings".to_string());
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -372,6 +441,12 @@ fn emit_hotkey_error(app: &AppHandle, message: String) {
 }
 
 #[cfg(desktop)]
+fn record_startup_error(app: &AppHandle, startup_errors: &StartupErrors, message: String) {
+    startup_errors.push(message.clone());
+    emit_hotkey_error(app, message);
+}
+
+#[cfg(desktop)]
 fn format_toggle_label(toggle: &ToggleKey) -> String {
     match toggle {
         ToggleKey::Single(s) => s.clone(),
@@ -380,13 +455,22 @@ fn format_toggle_label(toggle: &ToggleKey) -> String {
 }
 
 #[cfg(desktop)]
+#[derive(Debug, Default)]
+pub(crate) struct ResolvedShortcuts {
+    pub ptt: Option<Shortcut>,
+    pub toggle: Option<Shortcut>,
+    pub load_model: Option<Shortcut>,
+    pub cancel: Option<Shortcut>,
+}
+
+#[cfg(desktop)]
 fn resolve_unique_shortcut(
-    app: &AppHandle,
     name: &str,
     label: &str,
     parsed: Result<Shortcut, String>,
     seen: &mut Vec<(&'static str, Shortcut)>,
     static_label: &'static str,
+    errors: &mut Vec<String>,
 ) -> Option<Shortcut> {
     match parsed {
         Ok(shortcut) => {
@@ -395,7 +479,7 @@ fn resolve_unique_shortcut(
                     "Duplicate hotkey '{label}' configured for {name} (conflicts with {prev_name}); skipping."
                 );
                 eprintln!("[whisperkey] {msg}");
-                emit_hotkey_error(app, msg);
+                errors.push(msg);
                 None
             } else {
                 seen.push((static_label, shortcut));
@@ -405,10 +489,73 @@ fn resolve_unique_shortcut(
         Err(err) => {
             let msg = format!("Invalid hotkey '{label}' for {name}: {err}");
             eprintln!("[whisperkey] {msg}");
-            emit_hotkey_error(app, msg);
+            errors.push(msg);
             None
         }
     }
+}
+
+#[cfg(desktop)]
+pub(crate) fn resolve_configured_shortcuts(
+    hotkeys_cfg: &HotkeysConfig,
+) -> (ResolvedShortcuts, Vec<String>) {
+    let mut seen: Vec<(&'static str, Shortcut)> = Vec::new();
+    let mut errors = Vec::new();
+
+    let ptt = resolve_unique_shortcut(
+        "hotkeys.ptt",
+        &hotkeys_cfg.ptt,
+        parse_shortcut(&hotkeys_cfg.ptt),
+        &mut seen,
+        "hotkeys.ptt",
+        &mut errors,
+    );
+
+    let toggle_label = format_toggle_label(&hotkeys_cfg.toggle);
+    let toggle = resolve_unique_shortcut(
+        "hotkeys.toggle",
+        &toggle_label,
+        parse_toggle_shortcut(&hotkeys_cfg.toggle),
+        &mut seen,
+        "hotkeys.toggle",
+        &mut errors,
+    );
+
+    let load_model = if hotkeys_cfg.load_model_key.trim().is_empty() {
+        None
+    } else {
+        resolve_unique_shortcut(
+            "hotkeys.load_model_key",
+            &hotkeys_cfg.load_model_key,
+            parse_shortcut(&hotkeys_cfg.load_model_key),
+            &mut seen,
+            "hotkeys.load_model_key",
+            &mut errors,
+        )
+    };
+
+    let cancel = if hotkeys_cfg.cancel.trim().is_empty() {
+        None
+    } else {
+        resolve_unique_shortcut(
+            "hotkeys.cancel",
+            &hotkeys_cfg.cancel,
+            parse_shortcut(&hotkeys_cfg.cancel),
+            &mut seen,
+            "hotkeys.cancel",
+            &mut errors,
+        )
+    };
+
+    (
+        ResolvedShortcuts {
+            ptt,
+            toggle,
+            load_model,
+            cancel,
+        },
+        errors,
+    )
 }
 
 #[cfg(desktop)]
@@ -418,6 +565,7 @@ fn matches_shortcut(target: Option<Shortcut>, incoming: &Shortcut) -> bool {
 
 /// Registers configured global shortcuts (`ptt`, `toggle`, `load_model_key`) and returns a [`CancelShortcutController`].
 #[cfg(desktop)]
+#[allow(clippy::too_many_arguments)]
 pub fn register_hotkeys(
     app: &AppHandle,
     hotkeys_cfg: &HotkeysConfig,
@@ -426,53 +574,18 @@ pub fn register_hotkeys(
     transcriber: SidecarTranscriber,
     sink: Arc<dyn EventSink>,
     gate: Arc<UtteranceGate>,
+    startup_errors: &StartupErrors,
 ) -> CancelShortcutController {
-    let mut seen: Vec<(&'static str, Shortcut)> = Vec::new();
+    let (resolved, config_errors) = resolve_configured_shortcuts(hotkeys_cfg);
+    for msg in config_errors {
+        record_startup_error(app, startup_errors, msg);
+    }
 
-    let ptt_shortcut = resolve_unique_shortcut(
-        app,
-        "hotkeys.ptt",
-        &hotkeys_cfg.ptt,
-        parse_shortcut(&hotkeys_cfg.ptt),
-        &mut seen,
-        "hotkeys.ptt",
-    );
-
+    let ptt_shortcut = resolved.ptt;
+    let toggle_shortcut = resolved.toggle;
+    let load_model_shortcut = resolved.load_model;
+    let cancel_shortcut = resolved.cancel;
     let toggle_label = format_toggle_label(&hotkeys_cfg.toggle);
-    let toggle_shortcut = resolve_unique_shortcut(
-        app,
-        "hotkeys.toggle",
-        &toggle_label,
-        parse_toggle_shortcut(&hotkeys_cfg.toggle),
-        &mut seen,
-        "hotkeys.toggle",
-    );
-
-    let load_model_shortcut = if hotkeys_cfg.load_model_key.trim().is_empty() {
-        None
-    } else {
-        resolve_unique_shortcut(
-            app,
-            "hotkeys.load_model_key",
-            &hotkeys_cfg.load_model_key,
-            parse_shortcut(&hotkeys_cfg.load_model_key),
-            &mut seen,
-            "hotkeys.load_model_key",
-        )
-    };
-
-    let cancel_shortcut = if hotkeys_cfg.cancel.trim().is_empty() {
-        None
-    } else {
-        resolve_unique_shortcut(
-            app,
-            "hotkeys.cancel",
-            &hotkeys_cfg.cancel,
-            parse_shortcut(&hotkeys_cfg.cancel),
-            &mut seen,
-            "hotkeys.cancel",
-        )
-    };
 
     let cancel_ctrl = CancelShortcutController::new(cancel_shortcut);
 
@@ -493,6 +606,7 @@ pub fn register_hotkeys(
                             recorder.as_ref(),
                             &worker_transcriber,
                             sink.as_ref(),
+                            &worker_gate,
                         ) {
                             Ok(()) => worker_cancel_ctrl.enable(&worker_app),
                             Err(err) => {
@@ -518,7 +632,7 @@ pub fn register_hotkeys(
                             sink.as_ref(),
                             &worker_gate,
                         ) {
-                            emit_hotkey_error(&worker_app, err);
+                            eprintln!("[whisperkey] {err}");
                         }
                     }
                     HotkeyWork::ToggleModel => {
@@ -590,7 +704,7 @@ pub fn register_hotkeys(
     if let Err(err) = app.plugin(plugin) {
         let msg = format!("Failed to initialize global shortcut plugin: {err}");
         eprintln!("[whisperkey] {msg}");
-        emit_hotkey_error(app, msg);
+        record_startup_error(app, startup_errors, msg);
         return cancel_ctrl;
     }
 
@@ -607,7 +721,7 @@ pub fn register_hotkeys(
         if let Err(err) = gs.register(shortcut) {
             let msg = format!("Failed to register global hotkey {label}: {err}");
             eprintln!("[whisperkey] {msg}");
-            emit_hotkey_error(app, msg);
+            record_startup_error(app, startup_errors, msg);
         }
     }
 
@@ -991,5 +1105,91 @@ mod tests {
         assert!(parse_shortcut("").is_err());
         assert!(parse_shortcut("ctrl+shift").is_err());
         assert!(parse_toggle_shortcut(&ToggleKey::Combo(vec![])).is_err());
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn parser_supports_lock_navigation_menu_numpad_and_explains_lone_modifiers() {
+        let cases = [
+            ("caps_lock", Code::CapsLock),
+            ("capslock", Code::CapsLock),
+            ("scroll_lock", Code::ScrollLock),
+            ("pause", Code::Pause),
+            ("num_lock", Code::NumLock),
+            ("numlock", Code::NumLock),
+            ("print_screen", Code::PrintScreen),
+            ("printscreen", Code::PrintScreen),
+            ("menu", Code::ContextMenu),
+            ("context_menu", Code::ContextMenu),
+            ("up", Code::ArrowUp),
+            ("down", Code::ArrowDown),
+            ("left", Code::ArrowLeft),
+            ("right", Code::ArrowRight),
+            ("numpad0", Code::Numpad0),
+            ("numpad_0", Code::Numpad0),
+            ("num0", Code::Numpad0),
+            ("numpad1", Code::Numpad1),
+            ("numpad2", Code::Numpad2),
+            ("numpad3", Code::Numpad3),
+            ("numpad4", Code::Numpad4),
+            ("numpad5", Code::Numpad5),
+            ("numpad6", Code::Numpad6),
+            ("numpad7", Code::Numpad7),
+            ("numpad8", Code::Numpad8),
+            ("numpad9", Code::Numpad9),
+            ("numpad_9", Code::Numpad9),
+            ("num9", Code::Numpad9),
+            ("numpad_add", Code::NumpadAdd),
+            ("numpad_subtract", Code::NumpadSubtract),
+            ("numpad_multiply", Code::NumpadMultiply),
+            ("numpad_divide", Code::NumpadDivide),
+            ("numpad_decimal", Code::NumpadDecimal),
+            ("numpad_enter", Code::NumpadEnter),
+            ("numpad_equal", Code::NumpadEqual),
+            ("numpad_comma", Code::NumpadComma),
+        ];
+
+        for (spec, expected) in cases {
+            assert_eq!(
+                parse_shortcut(spec).unwrap_or_else(|e| panic!("failed to parse '{spec}': {e}")),
+                Shortcut::new(None, expected),
+                "mismatch for '{spec}'"
+            );
+        }
+
+        for lone in ["ctrl", "alt", "shift", "win", "ctrl+shift"] {
+            let err = parse_shortcut(lone).expect_err(&format!("'{lone}' should be rejected"));
+            let lower = err.to_ascii_lowercase();
+            assert!(
+                lower.contains("modifier") && lower.contains("global shortcut"),
+                "lone modifier '{lone}' error should explain global shortcut rule: {err}"
+            );
+        }
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn resolve_configured_shortcuts_collects_duplicate_and_invalid_errors_for_startup_store() {
+        let cfg = HotkeysConfig {
+            ptt: "f9".to_string(),
+            toggle: ToggleKey::Single("f9".to_string()),
+            load_model_key: "banana".to_string(),
+            cancel: "esc".to_string(),
+        };
+
+        let (resolved, errors) = resolve_configured_shortcuts(&cfg);
+        assert_eq!(resolved.ptt, Some(Shortcut::new(None, Code::F9)));
+        assert_eq!(resolved.toggle, None);
+        assert_eq!(resolved.load_model, None);
+        assert_eq!(resolved.cancel, Some(Shortcut::new(None, Code::Escape)));
+        assert_eq!(errors.len(), 2, "expected duplicate + invalid errors: {errors:?}");
+        assert!(errors[0].contains("Duplicate"), "err[0]: {}", errors[0]);
+        assert!(errors[1].contains("Invalid"), "err[1]: {}", errors[1]);
+
+        let store = crate::state::StartupErrors::new();
+        for err in errors {
+            store.push(err);
+        }
+        assert_eq!(store.list().len(), 2);
     }
 }
