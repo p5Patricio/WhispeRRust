@@ -5,7 +5,7 @@ Branch: one feature branch per unit off local `main`, fast-forwarded into local 
 
 ## Specs
 
-- **S1 — Config.** A TOML config with the Python schema and defaults (`whisperkey/config.py:13-50`) and its validation rules (`:142-230`). Missing file → written from a commented template. `audio.device` is a first-class key, fixing the Python bug where `write_config` drops it. Location and import from the Python config are pending decision D1.
+- **S1 — Config.** A TOML config with the Python schema and defaults (`whisperkey/config.py:13-50`) and its validation rules (`:142-230`). Missing file → written from a commented template. `audio.device` is a first-class key, fixing the Python bug where `write_config` drops it. Location (D1, decided): own `%APPDATA%\WhispeRRust\config.toml`. When it is missing and `%APPDATA%\WhisperKey\config.toml` exists, the Python file is imported once (valid keys kept, invalid ones replaced by defaults) and the Python file is never written.
 - **S2 — Configurable hotkeys.** `hotkeys.ptt` (default f9), `toggle` (f10), `cancel` (esc: discards the recording in progress without transcribing it, only while recording), `load_model_key` ("" = off; toggles Game Mode).
 - **S3 — Sounds.** Generated beeps, no asset files: start 1200 Hz/100 ms, stop 800/100, ready 1000/80 + 1200/80, done 1400/60, error 400/300. Gated by `audio.notification_sounds`.
 - **S4 — History.** `~/.whisperkey/history.jsonl`, `{"timestamp": UTC ISO-8601, "text": stripped}`, empty text skipped, newest first (default 100), trimmed to the last 500 lines after each utterance, clear deletes the file. One entry per completed utterance.
@@ -22,14 +22,14 @@ Branch: one feature branch per unit off local `main`, fast-forwarded into local 
 
 ## Open decisions
 
-- **D1 — Config location:** own `%APPDATA%\WhispeRRust\config.toml` with a one-time import from `%APPDATA%\WhisperKey\config.toml`, or share the Python file.
+- **D1 — Config location:** decided 2026-12-12: own file plus one-time import (see S1).
 - **D2 — Release channel for WhispeRRust:** a separate repo, or the same repo with a scheme the Python updater cannot pick up.
 
 ## Tasks
 
 | ID | Specs | Route | Status | Commit |
 |----|-------|-------|--------|--------|
-| T1 | S1, S2 | Antigravity (config crate + hotkey wiring) | blocked on D1 | — |
+| T1 | S1, S2 | Antigravity (config crate + hotkey wiring) | in progress | — |
 | T2 | S3, S4 | Antigravity (sounds + history) | pending | — |
 | T3 | S5 | Antigravity (model management) | pending | — |
 | T4 | S6 | Antigravity (tray) | pending | — |
@@ -43,3 +43,4 @@ Order: T1 first, because every other unit reads config. Then T2-T5, then T6, bec
 
 - **L1 (2026-12-12, user request, verbatim):** "Si sube todo a main, guarda el avance en documentacion y sigue con el bloque 2". Interpreted as fast-forwarding local `main` without a push, because the user asked on 2026-12-05 to keep everything local.
 - **L2 (mapping evidence):** an explorer mapped `whisperkey/` (config, models, tray, overlay, settings, onboarding, sounds, history, updater) with path:line evidence. Specs above are taken from it.
+- **L3 (2026-12-12, user decision on D1, verbatim):** "Own file + import".
