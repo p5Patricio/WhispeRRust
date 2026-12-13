@@ -8,6 +8,7 @@ pub mod recording;
 pub mod resolver;
 pub mod sidecar;
 pub mod state;
+pub mod tray;
 
 use std::sync::{Arc, Mutex};
 
@@ -39,6 +40,8 @@ impl TauriEventSink {
 
 impl EventSink for TauriEventSink {
     fn emit_status(&self, status: EngineStatus) {
+        #[cfg(desktop)]
+        crate::tray::update_tray(&self.app, &status);
         if let Err(err) = self.app.emit("engine-status", status) {
             eprintln!("[whisperkey] failed to emit engine-status: {err}");
         }
@@ -112,35 +115,90 @@ fn engine_status(manager: State<'_, SidecarManager>) -> EngineStatus {
     manager.status()
 }
 
+/// Shows, unminimizes, and focuses the main application window.
+pub(crate) fn show_main_window(app: &AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    let mut errors = Vec::new();
+    if let Err(err) = window.show() {
+        errors.push(format!("show: {err}"));
+    }
+    if let Err(err) = window.unminimize() {
+        errors.push(format!("unminimize: {err}"));
+    }
+    if let Err(err) = window.set_focus() {
+        errors.push(format!("focus: {err}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "failed to show main window ({})",
+            errors.join(", ")
+        ))
+    }
+}
+
+/// Stops any active recording, disables the cancel shortcut, and resets hotkey state.
+pub(crate) async fn stop_active_recording_if_needed(app: &AppHandle) -> Result<(), String> {
+    let recorder = app
+        .try_state::<Arc<Recorder>>()
+        .ok_or_else(|| "recorder state unavailable".to_string())?;
+    if !recorder.is_recording() {
+        return Ok(());
+    }
+    let manager = app
+        .try_state::<SidecarManager>()
+        .ok_or_else(|| "sidecar manager state unavailable".to_string())?;
+    let hotkey_sm = app
+        .try_state::<Arc<Mutex<HotkeyStateMachine>>>()
+        .ok_or_else(|| "hotkey state unavailable".to_string())?;
+    let cancel_ctrl = app
+        .try_state::<CancelShortcutController>()
+        .ok_or_else(|| "cancel shortcut controller state unavailable".to_string())?;
+
+    cancel_ctrl.disable(app);
+    let rec = Arc::clone(recorder.inner());
+    let sink = manager.sink();
+    tauri::async_runtime::spawn_blocking(move || {
+        recording::stop_recording(rec.as_ref(), sink.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if let Ok(mut guard) = hotkey_sm.lock() {
+        guard.reset_active();
+    }
+    Ok(())
+}
+
+/// Loads the inference engine via the managed [`SidecarManager`].
+pub(crate) async fn load_engine(app: &AppHandle) -> Result<(), String> {
+    let manager = app
+        .try_state::<SidecarManager>()
+        .ok_or_else(|| "sidecar manager state unavailable".to_string())?;
+    manager.engine_load_async().await
+}
+
+/// Enables Game Mode by stopping any active recording and unloading the sidecar.
+pub(crate) async fn enable_game_mode(app: &AppHandle) -> Result<(), String> {
+    stop_active_recording_if_needed(app).await?;
+    let manager = app
+        .try_state::<SidecarManager>()
+        .ok_or_else(|| "sidecar manager state unavailable".to_string())?;
+    manager.game_mode_on_async().await
+}
+
 /// Loads the inference engine into memory.
 #[tauri::command]
-async fn engine_load(manager: State<'_, SidecarManager>) -> Result<(), String> {
-    manager.engine_load_async().await
+async fn engine_load(app: AppHandle) -> Result<(), String> {
+    load_engine(&app).await
 }
 
 /// Enables Game Mode by stopping any active recording, killing the sidecar process, and releasing 100% of its VRAM.
 #[tauri::command]
-async fn game_mode_on(
-    app: AppHandle,
-    manager: State<'_, SidecarManager>,
-    recorder: State<'_, Arc<Recorder>>,
-    hotkey_sm: State<'_, Arc<Mutex<HotkeyStateMachine>>>,
-    cancel_ctrl: State<'_, CancelShortcutController>,
-) -> Result<(), String> {
-    if recorder.is_recording() {
-        cancel_ctrl.disable(&app);
-        let rec = Arc::clone(&recorder);
-        let sink = manager.sink();
-        tauri::async_runtime::spawn_blocking(move || {
-            recording::stop_recording(rec.as_ref(), sink.as_ref())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        if let Ok(mut guard) = hotkey_sm.lock() {
-            guard.reset_active();
-        }
-    }
-    manager.game_mode_on_async().await
+async fn game_mode_on(app: AppHandle) -> Result<(), String> {
+    enable_game_mode(&app).await
 }
 
 /// Disables Game Mode by spawning the sidecar and reloading the inference model.
@@ -199,10 +257,8 @@ pub fn run() {
     #[cfg(desktop)]
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
+            if let Err(err) = show_main_window(app) {
+                eprintln!("[whisperkey] failed to focus main window on second instance: {err}");
             }
         }));
     }
@@ -257,6 +313,8 @@ pub fn run() {
             #[cfg(not(desktop))]
             let cancel_ctrl = CancelShortcutController::disabled();
 
+            let initial_status = manager.status();
+
             app.manage(Mutex::new(app_config));
             app.manage(startup_errors);
             app.manage(utterance_gate);
@@ -264,7 +322,30 @@ pub fn run() {
             app.manage(manager);
             app.manage(recorder);
             app.manage(hotkey_sm);
+
+            #[cfg(desktop)]
+            if let Err(err) = tray::setup_tray(app.handle(), &initial_status) {
+                let msg = format!("Failed to initialize system tray: {err}");
+                eprintln!("[whisperkey] {msg}");
+                app.state::<StartupErrors>().push(msg.clone());
+                if let Err(emit_err) = app
+                    .handle()
+                    .emit("hotkey-error", HotkeyErrorEvent { message: msg })
+                {
+                    eprintln!("[whisperkey] failed to emit hotkey-error: {emit_err}");
+                }
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    if let Err(err) = window.hide() {
+                        eprintln!("[whisperkey] failed to hide main window: {err}");
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             engine_status,
