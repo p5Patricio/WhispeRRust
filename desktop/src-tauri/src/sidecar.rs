@@ -3,6 +3,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -11,10 +12,14 @@ use thiserror::Error;
 use wk_protocol::{encode_samples, read_message, write_message, ProtocolError, Request, Response};
 
 use crate::job::JobObject;
-use crate::resolver::{resolve_model_path, resolve_sidecar_path};
+use crate::models::{
+    ensure_model_with, DownloadEventKind, HttpDownloader, ModelError, NvidiaSmiVramDetector,
+    UreqDownloader, VramDetector,
+};
+use crate::resolver::{default_home_dir, resolve_sidecar_path};
 use crate::state::{
-    EngineState, EngineStateMachine, EngineStatus, HotkeyErrorEvent, RecordingEvent,
-    TranscriptEvent, TransitionAction,
+    EngineState, EngineStateMachine, EngineStatus, HotkeyErrorEvent, ModelDownloadEvent,
+    RecordingEvent, TranscriptEvent, TransitionAction,
 };
 
 /// Errors returned by `SidecarManager` operations.
@@ -22,11 +27,8 @@ use crate::state::{
 pub enum SidecarError {
     #[error("inference binary not found in any expected location: {searched:?}")]
     BinaryNotFound { searched: Vec<PathBuf> },
-    #[error("no Whisper model found at {primary} or {fallback}")]
-    ModelNotFound {
-        primary: PathBuf,
-        fallback: PathBuf,
-    },
+    #[error("{0}")]
+    Model(#[from] ModelError),
     #[error("failed to spawn inference sidecar: {0}")]
     SpawnFailed(std::io::Error),
     #[error("failed to bind sidecar to Win32 Job Object: {0}")]
@@ -42,6 +44,7 @@ pub enum SidecarError {
 /// Sink for forwarding sidecar status updates, transcripts, recording state, and stderr logs to the host app.
 pub trait EventSink: Send + Sync + 'static {
     fn emit_status(&self, status: EngineStatus);
+    fn emit_model_download(&self, _event: ModelDownloadEvent) {}
     fn emit_transcript(&self, event: TranscriptEvent);
     fn emit_recording(&self, event: RecordingEvent);
     fn emit_recording_cancelled(&self) {}
@@ -51,13 +54,33 @@ pub trait EventSink: Send + Sync + 'static {
 }
 
 /// Configuration overrides and load parameters for `SidecarManager`.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SidecarConfig {
     pub binary_path: Option<PathBuf>,
     pub extra_args: Vec<String>,
     pub model_path: Option<PathBuf>,
+    pub model_name: Option<String>,
+    pub models_home_dir: Option<PathBuf>,
+    pub vram_detector: Option<Arc<dyn VramDetector>>,
+    pub http_client: Option<Arc<dyn HttpDownloader>>,
     pub language: Option<String>,
     pub initial_prompt: Option<String>,
+}
+
+impl std::fmt::Debug for SidecarConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SidecarConfig")
+            .field("binary_path", &self.binary_path)
+            .field("extra_args", &self.extra_args)
+            .field("model_path", &self.model_path)
+            .field("model_name", &self.model_name)
+            .field("models_home_dir", &self.models_home_dir)
+            .field("vram_detector", &self.vram_detector.as_ref().map(|_| ".."))
+            .field("http_client", &self.http_client.as_ref().map(|_| ".."))
+            .field("language", &self.language)
+            .field("initial_prompt", &self.initial_prompt)
+            .finish()
+    }
 }
 
 struct ActiveProcess {
@@ -73,6 +96,10 @@ struct ManagerState {
     sm: EngineStateMachine,
     active: Option<ActiveProcess>,
     generation: u64,
+    download_cancel: Option<Arc<AtomicBool>>,
+    model_name: Option<String>,
+    language: Option<String>,
+    initial_prompt: Option<String>,
 }
 
 pub(crate) struct SidecarInner {
@@ -94,6 +121,9 @@ impl SidecarManager {
 
     /// Creates a `SidecarManager` with explicit configuration overrides.
     pub fn with_config(sink: Arc<dyn EventSink>, config: SidecarConfig) -> Self {
+        let model_name = config.model_name.clone();
+        let language = config.language.clone();
+        let initial_prompt = config.initial_prompt.clone();
         Self {
             inner: Arc::new(SidecarInner {
                 sink,
@@ -102,9 +132,30 @@ impl SidecarManager {
                     sm: EngineStateMachine::new(),
                     active: None,
                     generation: 0,
+                    download_cancel: None,
+                    model_name,
+                    language,
+                    initial_prompt,
                 }),
             }),
         }
+    }
+
+    /// Updates mutable model and transcription settings for subsequent engine loads.
+    pub fn update_runtime_config(
+        &self,
+        model_name: String,
+        language: Option<String>,
+        initial_prompt: Option<String>,
+    ) {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .expect("sidecar state mutex poisoned");
+        guard.model_name = Some(model_name);
+        guard.language = language;
+        guard.initial_prompt = initial_prompt;
     }
 
     /// Returns a snapshot of the current engine status.
@@ -249,12 +300,20 @@ impl SidecarManager {
     }
 
     fn game_mode_on_inner(inner: &Arc<SidecarInner>) -> Result<(), SidecarError> {
-        let (proc, status) = {
+        let (proc, cancel, status) = {
             let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
             guard.sm.game_mode_on();
             guard.generation = guard.generation.wrapping_add(1);
-            (guard.active.take(), guard.sm.status_payload())
+            (
+                guard.active.take(),
+                guard.download_cancel.take(),
+                guard.sm.status_payload(),
+            )
         };
+
+        if let Some(cancel) = cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
 
         if let Some(mut proc) = proc {
             drop(proc.stdin.take());
@@ -294,10 +353,107 @@ impl SidecarManager {
             None => resolve_sidecar_path().map_err(|searched| SidecarError::BinaryNotFound { searched })?,
         };
 
-        let model_path = match &inner.config.model_path {
-            Some(path) => path.clone(),
-            None => resolve_model_path()
-                .map_err(|(primary, fallback)| SidecarError::ModelNotFound { primary, fallback })?,
+        let model_path = if let Some(path) = &inner.config.model_path {
+            path.clone()
+        } else {
+            let (configured_model, cancel) = {
+                let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+                if guard.generation != my_gen {
+                    return Ok(());
+                }
+                let configured_model = guard
+                    .model_name
+                    .clone()
+                    .unwrap_or_else(|| "auto".to_string());
+                let cancel = Arc::new(AtomicBool::new(false));
+                guard.download_cancel = Some(Arc::clone(&cancel));
+                (configured_model, cancel)
+            };
+
+            let home_dir = inner
+                .config
+                .models_home_dir
+                .clone()
+                .unwrap_or_else(default_home_dir);
+            let vram: Arc<dyn VramDetector> = inner
+                .config
+                .vram_detector
+                .clone()
+                .unwrap_or_else(|| Arc::new(NvidiaSmiVramDetector));
+            let http: Arc<dyn HttpDownloader> = inner
+                .config
+                .http_client
+                .clone()
+                .unwrap_or_else(|| Arc::new(UreqDownloader));
+
+            let ensure_res = ensure_model_with(
+                &home_dir,
+                &configured_model,
+                vram.as_ref(),
+                http.as_ref(),
+                cancel.as_ref(),
+                |event, kind| {
+                    let (is_current, emit_status) = {
+                        let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+                        if guard.generation != my_gen {
+                            (false, None)
+                        } else if matches!(
+                            kind,
+                            DownloadEventKind::Started | DownloadEventKind::Progress
+                        ) {
+                            let status = if guard
+                                .sm
+                                .on_download_progress(event.model.clone(), event.percent)
+                                == TransitionAction::EmitStatus
+                            {
+                                Some(guard.sm.status_payload())
+                            } else {
+                                None
+                            };
+                            (true, status)
+                        } else {
+                            (true, None)
+                        }
+                    };
+                    if is_current {
+                        inner.sink.emit_model_download(event);
+                    }
+                    if let Some(status) = emit_status {
+                        inner.sink.emit_status(status);
+                    }
+                },
+            );
+
+            {
+                let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+                if guard.generation == my_gen {
+                    guard.download_cancel = None;
+                }
+            }
+
+            match ensure_res {
+                Ok(res) => {
+                    if res.downloaded {
+                        let emit_loading = {
+                            let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+                            if guard.generation != my_gen {
+                                return Ok(());
+                            }
+                            if guard.sm.on_download_complete() == TransitionAction::EmitStatus {
+                                Some(guard.sm.status_payload())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(status) = emit_loading {
+                            inner.sink.emit_status(status);
+                        }
+                    }
+                    res.path
+                }
+                Err(ModelError::Cancelled { .. }) => return Ok(()),
+                Err(err) => return Err(SidecarError::Model(err)),
+            }
         };
 
         let job = JobObject::new_kill_on_close().map_err(SidecarError::JobObjectFailed)?;
@@ -336,19 +492,26 @@ impl SidecarManager {
             .take()
             .ok_or_else(|| SidecarError::Io(std::io::Error::other("missing child stderr")))?;
 
-        let language = inner
-            .config
-            .language
-            .as_deref()
-            .map(str::trim)
-            .filter(|lang| !lang.is_empty())
-            .map(str::to_string);
-        let initial_prompt = inner
-            .config
-            .initial_prompt
-            .as_deref()
-            .filter(|prompt| !prompt.is_empty())
-            .map(str::to_string);
+        let (language, initial_prompt) = {
+            let guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            if guard.generation != my_gen {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(());
+            }
+            let language = guard
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|lang| !lang.is_empty())
+                .map(str::to_string);
+            let initial_prompt = guard
+                .initial_prompt
+                .as_deref()
+                .filter(|prompt| !prompt.is_empty())
+                .map(str::to_string);
+            (language, initial_prompt)
+        };
 
         let load_req = Request::Load {
             model_path: model_path.to_string_lossy().into_owned(),
@@ -559,6 +722,9 @@ impl Drop for SidecarManager {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.inner.state.lock() {
             guard.generation = guard.generation.wrapping_add(1);
+            if let Some(cancel) = guard.download_cancel.take() {
+                cancel.store(true, Ordering::SeqCst);
+            }
             if let Some(mut proc) = guard.active.take() {
                 drop(guard);
                 // Drop JobObject first without calling child.kill() so JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE terminates the child.
@@ -590,11 +756,14 @@ impl SidecarTranscriber {
             .is_some_and(|inner| SidecarManager::is_ready_inner(&inner))
     }
 
-    /// Returns `true` if the underlying sidecar manager is currently `Ready` or `Loading`.
+    /// Returns `true` if the underlying sidecar manager is currently `Ready`, `Loading`, or `Downloading`.
     pub fn is_loaded_or_loading(&self) -> bool {
         self.inner.upgrade().is_some_and(|inner| {
             let guard = inner.state.lock().expect("sidecar state mutex poisoned");
-            matches!(guard.sm.state(), EngineState::Ready | EngineState::Loading)
+            matches!(
+                guard.sm.state(),
+                EngineState::Ready | EngineState::Loading | EngineState::Downloading { .. }
+            )
         })
     }
 

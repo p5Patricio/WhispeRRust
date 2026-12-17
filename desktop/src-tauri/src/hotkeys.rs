@@ -637,14 +637,18 @@ pub fn register_hotkeys(
                         }
                     }
                     HotkeyWork::ToggleModel => {
-                        let res = if worker_transcriber.is_loaded_or_loading() {
-                            worker_transcriber.game_mode_on()
-                        } else {
-                            worker_transcriber.game_mode_off()
-                        };
-                        if let Err(err) = res {
-                            emit_hotkey_error(&worker_app, err.to_string());
-                        }
+                        let app_handle = worker_app.clone();
+                        let unload = worker_transcriber.is_loaded_or_loading();
+                        tauri::async_runtime::spawn(async move {
+                            let res = if unload {
+                                crate::enable_game_mode(&app_handle).await
+                            } else {
+                                crate::load_engine(&app_handle).await
+                            };
+                            if let Err(err) = res {
+                                emit_hotkey_error(&app_handle, err);
+                            }
+                        });
                     }
                 }
             }

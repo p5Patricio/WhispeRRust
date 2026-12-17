@@ -19,6 +19,7 @@ toml = "1"
 thiserror = "2"
 crossbeam-channel = "0.5"
 arboard = "3"
+ureq = { version = "2", default-features = false, features = ["tls"] }
 wk-audio = { path = "../crates/wk-audio" }
 wk-protocol = { path = "../crates/wk-protocol" }
 

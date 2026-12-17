@@ -5,6 +5,7 @@ pub mod history;
 pub mod hotkeys;
 pub mod injection;
 pub mod job;
+pub mod models;
 pub mod recording;
 pub mod resolver;
 pub mod sidecar;
@@ -23,7 +24,10 @@ use crate::hotkeys::{CancelShortcutController, HotkeyStateMachine};
 use crate::injection::{InjectionWorker, UtteranceGate};
 use crate::sidecar::{EventSink, SidecarConfig, SidecarManager};
 use crate::sounds::SoundController;
-use crate::state::{EngineStatus, HotkeyErrorEvent, RecordingEvent, StartupErrors, TranscriptEvent};
+use crate::state::{
+    EngineStatus, HotkeyErrorEvent, ModelDownloadEvent, RecordingEvent, StartupErrors,
+    TranscriptEvent,
+};
 
 /// Event sink forwarding sidecar lifecycle events and stderr logs to the Tauri runtime.
 pub struct TauriEventSink {
@@ -56,6 +60,12 @@ impl EventSink for TauriEventSink {
         crate::tray::update_tray(&self.app, &status);
         if let Err(err) = self.app.emit("engine-status", status) {
             eprintln!("[whisperkey] failed to emit engine-status: {err}");
+        }
+    }
+
+    fn emit_model_download(&self, event: ModelDownloadEvent) {
+        if let Err(err) = self.app.emit("model-download", event) {
+            eprintln!("[whisperkey] failed to emit model-download: {err}");
         }
     }
 
@@ -112,17 +122,31 @@ fn get_config(config: State<'_, Mutex<Config>>) -> Result<Config, String> {
         .map_err(|_| "configuration state lock poisoned".to_string())
 }
 
+fn sidecar_runtime_params(cfg: &Config) -> (String, Option<String>, Option<String>) {
+    let language = (!cfg.transcription.language.trim().is_empty())
+        .then(|| cfg.transcription.language.clone());
+    let initial_prompt = (!cfg.transcription.prompt.is_empty())
+        .then(|| cfg.transcription.prompt.clone());
+    (cfg.model.name.clone(), language, initial_prompt)
+}
+
 /// Validates and writes a new application configuration to disk.
 ///
 /// Hotkey and notification sound changes saved this way apply on the next application start.
 #[tauri::command]
-fn save_config(new_config: Config, config: State<'_, Mutex<Config>>) -> Result<(), String> {
+fn save_config(
+    new_config: Config,
+    config: State<'_, Mutex<Config>>,
+    manager: State<'_, SidecarManager>,
+) -> Result<(), String> {
     config::validate_config(&new_config)?;
     config::write_config(&new_config)?;
+    let (model_name, language, initial_prompt) = sidecar_runtime_params(&new_config);
     let mut guard = config
         .lock()
         .map_err(|_| "configuration state lock poisoned".to_string())?;
     *guard = new_config;
+    manager.update_runtime_config(model_name, language, initial_prompt);
     Ok(())
 }
 
@@ -221,6 +245,12 @@ pub(crate) async fn load_engine(app: &AppHandle) -> Result<(), String> {
     let manager = app
         .try_state::<SidecarManager>()
         .ok_or_else(|| "sidecar manager state unavailable".to_string())?;
+    if let Some(cfg) = app.try_state::<Mutex<Config>>() {
+        if let Ok(guard) = cfg.lock() {
+            let (model_name, language, initial_prompt) = sidecar_runtime_params(&guard);
+            manager.update_runtime_config(model_name, language, initial_prompt);
+        }
+    }
     manager.engine_load_async().await
 }
 
@@ -247,8 +277,8 @@ async fn game_mode_on(app: AppHandle) -> Result<(), String> {
 
 /// Disables Game Mode by spawning the sidecar and reloading the inference model.
 #[tauri::command]
-async fn game_mode_off(manager: State<'_, SidecarManager>) -> Result<(), String> {
-    manager.game_mode_off_async().await
+async fn game_mode_off(app: AppHandle) -> Result<(), String> {
+    load_engine(&app).await
 }
 
 /// Starts microphone capture and chunk forwarding if the inference engine is `Ready`.
@@ -334,11 +364,11 @@ pub fn run() {
                 Arc::clone(&sounds),
             ));
 
+            let (model_name, language, initial_prompt) = sidecar_runtime_params(&app_config);
             let sidecar_config = SidecarConfig {
-                language: (!app_config.transcription.language.trim().is_empty())
-                    .then(|| app_config.transcription.language.clone()),
-                initial_prompt: (!app_config.transcription.prompt.is_empty())
-                    .then(|| app_config.transcription.prompt.clone()),
+                model_name: Some(model_name),
+                language,
+                initial_prompt,
                 ..SidecarConfig::default()
             };
             let manager = SidecarManager::with_config(sink, sidecar_config);

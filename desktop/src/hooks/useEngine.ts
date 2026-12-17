@@ -4,12 +4,14 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   EngineState,
   EngineStatusPayload,
+  ModelDownloadEventPayload,
   TranscriptEntry,
   TranscriptEventPayload,
 } from "../types/engine";
 
 const VALID_ENGINE_STATES: ReadonlySet<EngineState> = new Set([
   "stopped",
+  "downloading",
   "loading",
   "ready",
   "error",
@@ -38,6 +40,7 @@ export interface UseEngineResult {
   model: string | null;
   gpu: boolean | null;
   error: string | null;
+  downloadProgress: ModelDownloadEventPayload | null;
   gameMode: boolean;
   lastTranscript: TranscriptEntry | null;
   isPending: boolean;
@@ -48,13 +51,15 @@ export interface UseEngineResult {
 
 /**
  * Container hook managing engine lifecycle, Game Mode toggles,
- * and Tauri event subscriptions (`engine-status`, `transcript`).
+ * and Tauri event subscriptions (`engine-status`, `model-download`, `transcript`).
  */
 export function useEngine(): UseEngineResult {
   const [status, setStatus] = useState<EngineState>("stopped");
   const [model, setModel] = useState<string | null>(null);
   const [gpu, setGpu] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] =
+    useState<ModelDownloadEventPayload | null>(null);
   const [gameMode, setGameMode] = useState<boolean>(false);
   const [lastTranscript, setLastTranscript] = useState<TranscriptEntry | null>(null);
   const [isPending, setIsPending] = useState<boolean>(false);
@@ -68,6 +73,22 @@ export function useEngine(): UseEngineResult {
     if (!payload) return;
     if (isEngineState(payload.state)) {
       setStatus(payload.state);
+      if (payload.state === "downloading") {
+        const nextModel = payload.model ?? "model";
+        const nextPercent = Math.max(0, Math.min(100, payload.percent ?? 0));
+        setDownloadProgress((prev) =>
+          prev && prev.model === nextModel
+            ? { ...prev, percent: nextPercent }
+            : {
+                model: nextModel,
+                downloaded_bytes: 0,
+                total_bytes: null,
+                percent: nextPercent,
+              },
+        );
+      } else {
+        setDownloadProgress(null);
+      }
     }
     if (payload.model !== undefined) {
       setModel(payload.model ?? null);
@@ -85,6 +106,7 @@ export function useEngine(): UseEngineResult {
   useEffect(() => {
     let cancelled = false;
     let unlistenStatus: UnlistenFn | undefined;
+    let unlistenDownload: UnlistenFn | undefined;
     let unlistenTranscript: UnlistenFn | undefined;
 
     async function init() {
@@ -109,7 +131,18 @@ export function useEngine(): UseEngineResult {
           unlistenStatus = unlistenA;
         }
 
-        const unlistenB = await listen<TranscriptEventPayload>("transcript", (event) => {
+        const unlistenB = await listen<ModelDownloadEventPayload>("model-download", (event) => {
+          if (!cancelled && event.payload) {
+            setDownloadProgress(event.payload);
+          }
+        });
+        if (cancelled) {
+          unlistenB();
+        } else {
+          unlistenDownload = unlistenB;
+        }
+
+        const unlistenC = await listen<TranscriptEventPayload>("transcript", (event) => {
           if (cancelled || !event.payload) return;
           const chunkText = event.payload.text?.trim();
           const isFinal = Boolean(event.payload.is_final);
@@ -133,9 +166,9 @@ export function useEngine(): UseEngineResult {
           utteranceCompleteRef.current = isFinal;
         });
         if (cancelled) {
-          unlistenB();
+          unlistenC();
         } else {
-          unlistenTranscript = unlistenB;
+          unlistenTranscript = unlistenC;
         }
       } catch {
         // Ignore event registration failure outside Tauri runtime.
@@ -147,6 +180,7 @@ export function useEngine(): UseEngineResult {
     return () => {
       cancelled = true;
       unlistenStatus?.();
+      unlistenDownload?.();
       unlistenTranscript?.();
     };
   }, [applyStatusPayload]);
@@ -181,6 +215,7 @@ export function useEngine(): UseEngineResult {
     model,
     gpu,
     error,
+    downloadProgress,
     gameMode,
     lastTranscript,
     isPending,

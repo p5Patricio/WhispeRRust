@@ -105,6 +105,19 @@ pub fn map_engine_status(status: &EngineStatus) -> TrayPresentation {
             state: TrayState::Idle,
             tooltip: "WhispeRRust \u{2014} Idle (Game Mode)".to_string(),
         },
+        "downloading" => {
+            let model_label = status
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or("model");
+            let pct = status.percent.unwrap_or(0).min(100);
+            TrayPresentation {
+                state: TrayState::Loading,
+                tooltip: format!("WhispeRRust \u{2014} Downloading {model_label}\u{2026} {pct}%"),
+            }
+        }
         "loading" => TrayPresentation {
             state: TrayState::Loading,
             tooltip: "WhispeRRust \u{2014} Loading model\u{2026}".to_string(),
@@ -335,6 +348,7 @@ mod tests {
             model: None,
             gpu: None,
             message: message.map(str::to_string),
+            percent: None,
         }
     }
 
@@ -353,12 +367,44 @@ mod tests {
     }
 
     #[test]
+    fn map_downloading_status_to_loading_icon_and_progress_tooltip() {
+        let downloading = EngineStatus {
+            state: "downloading".to_string(),
+            model: Some("small".to_string()),
+            gpu: None,
+            message: None,
+            percent: Some(42),
+        };
+        let presentation = map_engine_status(&downloading);
+        assert_eq!(presentation.state, TrayState::Loading);
+        assert_eq!(
+            presentation.tooltip,
+            "WhispeRRust \u{2014} Downloading small\u{2026} 42%"
+        );
+
+        let clamped_and_default = EngineStatus {
+            state: "downloading".to_string(),
+            model: None,
+            gpu: None,
+            message: None,
+            percent: Some(120),
+        };
+        let fallback = map_engine_status(&clamped_and_default);
+        assert_eq!(fallback.state, TrayState::Loading);
+        assert_eq!(
+            fallback.tooltip,
+            "WhispeRRust \u{2014} Downloading model\u{2026} 100%"
+        );
+    }
+
+    #[test]
     fn map_ready_status_to_ready_and_tooltip() {
         let status = EngineStatus {
             state: "ready".to_string(),
             model: Some("ggml-small.bin".to_string()),
             gpu: Some(true),
             message: None,
+            percent: None,
         };
         let presentation = map_engine_status(&status);
         assert_eq!(presentation.state, TrayState::Ready);
@@ -416,6 +462,20 @@ mod tests {
         assert_eq!(map_engine_status(&sm.status_payload()).state, TrayState::Idle);
 
         sm.request_load();
+        assert_eq!(
+            map_engine_status(&sm.status_payload()).state,
+            TrayState::Loading
+        );
+
+        sm.on_download_progress("small".to_string(), 33);
+        let downloading = map_engine_status(&sm.status_payload());
+        assert_eq!(downloading.state, TrayState::Loading);
+        assert_eq!(
+            downloading.tooltip,
+            "WhispeRRust \u{2014} Downloading small\u{2026} 33%"
+        );
+
+        sm.on_download_complete();
         assert_eq!(
             map_engine_status(&sm.status_payload()).state,
             TrayState::Loading

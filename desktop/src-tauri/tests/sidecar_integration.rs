@@ -1,15 +1,21 @@
 //! Integration tests for `SidecarManager` and Win32 Job Object lifecycle guarantees.
 
+use std::io::{Cursor, Read};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use whisperkey_desktop_lib::models::{HttpDownloader, HttpResponseStream, VramDetector};
 use whisperkey_desktop_lib::sidecar::{EventSink, SidecarConfig, SidecarManager};
-use whisperkey_desktop_lib::state::{EngineStatus, RecordingEvent, TranscriptEvent};
+use whisperkey_desktop_lib::state::{
+    EngineStatus, ModelDownloadEvent, RecordingEvent, TranscriptEvent,
+};
 
 #[derive(Default)]
 struct RecordedEvents {
     statuses: Vec<EngineStatus>,
+    downloads: Vec<ModelDownloadEvent>,
     transcripts: Vec<TranscriptEvent>,
     transcription_errors: Vec<(u64, String)>,
     stderr_lines: Vec<String>,
@@ -94,12 +100,22 @@ impl RecordingSink {
     fn statuses(&self) -> Vec<EngineStatus> {
         self.events.lock().unwrap().statuses.clone()
     }
+
+    fn downloads(&self) -> Vec<ModelDownloadEvent> {
+        self.events.lock().unwrap().downloads.clone()
+    }
 }
 
 impl EventSink for RecordingSink {
     fn emit_status(&self, status: EngineStatus) {
         let mut guard = self.events.lock().unwrap();
         guard.statuses.push(status);
+        self.cv.notify_all();
+    }
+
+    fn emit_model_download(&self, event: ModelDownloadEvent) {
+        let mut guard = self.events.lock().unwrap();
+        guard.downloads.push(event);
         self.cv.notify_all();
     }
 
@@ -362,4 +378,224 @@ fn chunk_transcription_error_notifies_sink_and_keeps_engine_ready() {
     assert_eq!(err_msg, "simulated transcribe failure");
     assert_eq!(manager.status().state, "ready");
     assert!(manager.is_ready());
+}
+
+struct FixedVram(Option<f64>);
+impl VramDetector for FixedVram {
+    fn total_vram_gb(&self) -> Option<f64> {
+        self.0
+    }
+}
+
+type IntegrationResponder = Box<dyn Fn(&str, usize) -> Result<HttpResponseStream, String> + Send + Sync>;
+
+struct FakeHttpClient {
+    calls: AtomicUsize,
+    responder: IntegrationResponder,
+}
+
+impl FakeHttpClient {
+    fn new<F>(responder: F) -> Arc<Self>
+    where
+        F: Fn(&str, usize) -> Result<HttpResponseStream, String> + Send + Sync + 'static,
+    {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            responder: Box::new(responder),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl HttpDownloader for FakeHttpClient {
+    fn get(&self, url: &str) -> Result<HttpResponseStream, String> {
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        (self.responder)(url, attempt)
+    }
+}
+
+#[test]
+fn missing_model_downloads_emits_progress_and_loads_sidecar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = b"fake-ggml-small-weights".to_vec();
+    let payload_len = payload.len() as u64;
+    let http = FakeHttpClient::new(move |_url, _attempt| {
+        Ok(HttpResponseStream {
+            content_length: Some(payload_len),
+            reader: Box::new(Cursor::new(payload.clone())),
+        })
+    });
+
+    let sink = RecordingSink::new();
+    let cfg = SidecarConfig {
+        binary_path: Some(fake_sidecar_binary()),
+        extra_args: vec!["--mode=normal".to_string()],
+        model_path: None,
+        model_name: Some("auto".to_string()),
+        models_home_dir: Some(tmp.path().to_path_buf()),
+        vram_detector: Some(Arc::new(FixedVram(Some(8.0)))),
+        http_client: Some(http.clone()),
+        ..SidecarConfig::default()
+    };
+    let manager = SidecarManager::with_config(sink.clone(), cfg);
+
+    manager.engine_load().expect("engine_load should succeed");
+    let ready = sink.wait_for_status("ready", Duration::from_secs(5));
+    assert_eq!(ready.state, "ready");
+    assert_eq!(http.calls(), 1);
+
+    let expected_model = tmp
+        .path()
+        .join(".whisperkey")
+        .join("models")
+        .join("ggml-small.bin");
+    assert_eq!(
+        std::fs::read(&expected_model).unwrap(),
+        b"fake-ggml-small-weights"
+    );
+
+    let downloads = sink.downloads();
+    assert!(!downloads.is_empty(), "expected model-download events");
+    assert_eq!(downloads.last().unwrap().model, "small");
+    assert_eq!(downloads.last().unwrap().percent, 100);
+    assert!(
+        sink.statuses().iter().any(|s| s.state == "downloading"),
+        "expected downloading status in {:?}",
+        sink.statuses()
+    );
+}
+
+#[test]
+fn existing_model_loads_without_network_access() {
+    let tmp = tempfile::tempdir().unwrap();
+    let models_dir = tmp.path().join(".whisperkey").join("models");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(models_dir.join("ggml-tiny.bin"), b"cached-model").unwrap();
+
+    let http = FakeHttpClient::new(|_, _| panic!("network must not be called"));
+    let sink = RecordingSink::new();
+    let cfg = SidecarConfig {
+        binary_path: Some(fake_sidecar_binary()),
+        extra_args: vec!["--mode=normal".to_string()],
+        model_path: None,
+        model_name: Some("tiny".to_string()),
+        models_home_dir: Some(tmp.path().to_path_buf()),
+        vram_detector: Some(Arc::new(FixedVram(Some(24.0)))),
+        http_client: Some(http.clone()),
+        ..SidecarConfig::default()
+    };
+    let manager = SidecarManager::with_config(sink.clone(), cfg);
+
+    manager.engine_load().expect("engine_load should succeed");
+    sink.wait_for_status("ready", Duration::from_secs(5));
+    assert_eq!(http.calls(), 0);
+    assert!(sink.downloads().is_empty());
+}
+
+#[test]
+fn three_download_failures_end_in_error_status_and_leave_no_bin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let http = FakeHttpClient::new(|_url, _attempt| Err("DNS lookup failed".to_string()));
+    let sink = RecordingSink::new();
+    let cfg = SidecarConfig {
+        binary_path: Some(fake_sidecar_binary()),
+        extra_args: vec!["--mode=normal".to_string()],
+        model_path: None,
+        model_name: Some("base".to_string()),
+        models_home_dir: Some(tmp.path().to_path_buf()),
+        vram_detector: Some(Arc::new(FixedVram(Some(8.0)))),
+        http_client: Some(http.clone()),
+        ..SidecarConfig::default()
+    };
+    let manager = SidecarManager::with_config(sink.clone(), cfg);
+
+    let err = manager
+        .engine_load()
+        .expect_err("engine_load should fail after 3 download errors");
+    let err_str = err.to_string();
+    assert!(err_str.contains("base"), "err: {err_str}");
+    assert!(err_str.contains("DNS lookup failed"), "err: {err_str}");
+    assert_eq!(http.calls(), 3);
+
+    let err_status = sink.wait_for_status("error", Duration::from_secs(5));
+    let msg = err_status.message.unwrap_or_default();
+    assert!(msg.contains("base"), "status message: {msg}");
+    assert!(msg.contains("DNS lookup failed"), "status message: {msg}");
+
+    let models_dir = tmp.path().join(".whisperkey").join("models");
+    assert!(!models_dir.join("ggml-base.bin").exists());
+    assert!(!models_dir.join("ggml-base.bin.part").exists());
+}
+
+#[test]
+fn concurrent_engine_load_requests_start_only_one_download() {
+    struct GateReader {
+        started_tx: Option<crossbeam_channel::Sender<()>>,
+        release_rx: crossbeam_channel::Receiver<()>,
+        inner: Cursor<Vec<u8>>,
+    }
+
+    impl Read for GateReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(tx) = self.started_tx.take() {
+                let _ = tx.send(());
+                let _ = self.release_rx.recv();
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+    let started_tx = Mutex::new(Some(started_tx));
+    let payload = b"concurrent-model-bytes".to_vec();
+    let payload_len = payload.len() as u64;
+
+    let http = FakeHttpClient::new(move |_url, _attempt| {
+        let tx = started_tx.lock().unwrap().take();
+        Ok(HttpResponseStream {
+            content_length: Some(payload_len),
+            reader: Box::new(GateReader {
+                started_tx: tx,
+                release_rx: release_rx.clone(),
+                inner: Cursor::new(payload.clone()),
+            }),
+        })
+    });
+
+    let sink = RecordingSink::new();
+    let cfg = SidecarConfig {
+        binary_path: Some(fake_sidecar_binary()),
+        extra_args: vec!["--mode=normal".to_string()],
+        model_path: None,
+        model_name: Some("small".to_string()),
+        models_home_dir: Some(tmp.path().to_path_buf()),
+        vram_detector: Some(Arc::new(FixedVram(Some(8.0)))),
+        http_client: Some(http.clone()),
+        ..SidecarConfig::default()
+    };
+    let manager = Arc::new(SidecarManager::with_config(sink.clone(), cfg));
+
+    let m1 = Arc::clone(&manager);
+    let t1 = std::thread::spawn(move || m1.engine_load());
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first download should reach HTTP stream");
+
+    // Second concurrent load request must return Ok(()) immediately without starting another download.
+    manager
+        .engine_load()
+        .expect("concurrent engine_load should be a no-op");
+    assert_eq!(http.calls(), 1);
+
+    release_tx.send(()).unwrap();
+    t1.join().unwrap().expect("first engine_load should succeed");
+
+    sink.wait_for_status("ready", Duration::from_secs(5));
+    assert_eq!(http.calls(), 1);
 }

@@ -1,11 +1,24 @@
-export type EngineState = "stopped" | "loading" | "ready" | "error";
+export type EngineState =
+  | "stopped"
+  | "downloading"
+  | "loading"
+  | "ready"
+  | "error";
 
 export interface EngineStatusPayload {
   state: EngineState;
   model?: string | null;
   gpu?: boolean | null;
   message?: string | null;
+  percent?: number | null;
   recording?: boolean | null;
+}
+
+export interface ModelDownloadEventPayload {
+  model: string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number;
 }
 
 export interface TranscriptEventPayload {

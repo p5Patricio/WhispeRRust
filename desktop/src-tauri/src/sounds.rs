@@ -317,6 +317,7 @@ mod tests {
             model: None,
             gpu: None,
             message: None,
+            percent: None,
         }
     }
 

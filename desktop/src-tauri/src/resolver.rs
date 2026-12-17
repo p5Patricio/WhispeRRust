@@ -10,12 +10,6 @@ pub const SIDECAR_BIN_NAME: &str = if cfg!(windows) {
     "wk-inference"
 };
 
-/// Preferred default Whisper model filename.
-pub const PRIMARY_MODEL_FILENAME: &str = "ggml-large-v3-turbo.bin";
-
-/// Fallback Whisper model filename when the primary model is absent.
-pub const FALLBACK_MODEL_FILENAME: &str = "ggml-small.bin";
-
 /// Inputs required to resolve the sidecar executable path deterministically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidecarResolveContext {
@@ -85,23 +79,31 @@ pub fn resolve_sidecar_path() -> Result<PathBuf, Vec<PathBuf>> {
     resolve_sidecar_path_with(&ctx, |path| path.is_file())
 }
 
-/// Resolves the Whisper model path under `home_dir/.whisperkey/models/` using `exists`.
-pub fn resolve_model_path_with<F>(home_dir: &Path, exists: F) -> Result<PathBuf, (PathBuf, PathBuf)>
+/// Returns the directory where Whisper GGML models are stored (`<home>/.whisperkey/models`).
+pub fn models_dir_in(home_dir: &Path) -> PathBuf {
+    home_dir.join(".whisperkey").join("models")
+}
+
+/// Returns the expected path for a resolved Whisper model (`ggml-<name>.bin`) under `home_dir`.
+pub fn model_path_in(home_dir: &Path, resolved_model_name: &str) -> PathBuf {
+    models_dir_in(home_dir).join(format!("ggml-{resolved_model_name}.bin"))
+}
+
+/// Resolves the configured Whisper model path under `home_dir/.whisperkey/models/` using `exists`.
+pub fn resolve_model_path_with<F>(
+    home_dir: &Path,
+    resolved_model_name: &str,
+    exists: F,
+) -> Result<PathBuf, PathBuf>
 where
     F: Fn(&Path) -> bool,
 {
-    let models_dir = home_dir.join(".whisperkey").join("models");
-    let primary = models_dir.join(PRIMARY_MODEL_FILENAME);
-    if exists(&primary) {
-        return Ok(primary);
+    let expected = model_path_in(home_dir, resolved_model_name);
+    if exists(&expected) {
+        Ok(expected)
+    } else {
+        Err(expected)
     }
-
-    let fallback = models_dir.join(FALLBACK_MODEL_FILENAME);
-    if exists(&fallback) {
-        return Ok(fallback);
-    }
-
-    Err((primary, fallback))
 }
 
 /// Resolves the current user's home directory from `USERPROFILE` (falling back to `HOME`, then `.`).
@@ -109,10 +111,10 @@ pub fn default_home_dir() -> PathBuf {
     home_dir_from_env(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"))
 }
 
-/// Resolves the Whisper model path from the current user's home directory.
-pub fn resolve_model_path() -> Result<PathBuf, (PathBuf, PathBuf)> {
+/// Resolves the configured Whisper model path from the current user's home directory.
+pub fn resolve_model_path(resolved_model_name: &str) -> Result<PathBuf, PathBuf> {
     let home = default_home_dir();
-    resolve_model_path_with(&home, |path| path.is_file())
+    resolve_model_path_with(&home, resolved_model_name, |path| path.is_file())
 }
 
 fn home_dir_from_env(userprofile: Option<OsString>, home: Option<OsString>) -> PathBuf {
@@ -243,30 +245,21 @@ mod tests {
     }
 
     #[test]
-    fn model_resolver_prefers_turbo_and_falls_back_to_small() {
+    fn model_resolver_resolves_configured_model_without_hardcoded_fallback() {
         let home = Path::new("C:/Users/Test");
-        let turbo = home
-            .join(".whisperkey")
-            .join("models")
-            .join(PRIMARY_MODEL_FILENAME);
-        let small = home
-            .join(".whisperkey")
-            .join("models")
-            .join(FALLBACK_MODEL_FILENAME);
+        let models_dir = home.join(".whisperkey").join("models");
+        let base = models_dir.join("ggml-base.bin");
+        let turbo = models_dir.join("ggml-large-v3-turbo.bin");
+        let small = models_dir.join("ggml-small.bin");
 
-        let both: HashSet<PathBuf> = [turbo.clone(), small.clone()].into();
+        let present: HashSet<PathBuf> = [base.clone(), turbo, small].into();
         assert_eq!(
-            resolve_model_path_with(home, |p| both.contains(p)).unwrap(),
-            turbo
+            resolve_model_path_with(home, "base", |p| present.contains(p)).unwrap(),
+            base
         );
 
-        let only_small: HashSet<PathBuf> = [small.clone()].into();
-        assert_eq!(
-            resolve_model_path_with(home, |p| only_small.contains(p)).unwrap(),
-            small
-        );
-
-        let err = resolve_model_path_with(home, |_| false).unwrap_err();
-        assert_eq!(err, (turbo, small));
+        // If the configured model is absent, do not fall back to turbo or small.
+        let err = resolve_model_path_with(home, "medium", |p| present.contains(p)).unwrap_err();
+        assert_eq!(err, models_dir.join("ggml-medium.bin"));
     }
 }

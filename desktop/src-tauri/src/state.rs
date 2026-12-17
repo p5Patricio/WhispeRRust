@@ -11,6 +11,7 @@ pub const DEFAULT_RESTART_WINDOW: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineState {
     Stopped,
+    Downloading { model: String, percent: u8 },
     Loading,
     Ready,
     Error(String),
@@ -23,6 +24,16 @@ pub struct EngineStatus {
     pub model: Option<String>,
     pub gpu: Option<bool>,
     pub message: Option<String>,
+    pub percent: Option<u8>,
+}
+
+/// Serializable payload emitted via the `model-download` event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelDownloadEvent {
+    pub model: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: u8,
 }
 
 /// Serializable payload emitted via the `transcript` event.
@@ -125,24 +136,35 @@ impl EngineStateMachine {
                 model: None,
                 gpu: None,
                 message: None,
+                percent: None,
+            },
+            EngineState::Downloading { model, percent } => EngineStatus {
+                state: "downloading".to_string(),
+                model: Some(model.clone()),
+                gpu: None,
+                message: None,
+                percent: Some(*percent),
             },
             EngineState::Loading => EngineStatus {
                 state: "loading".to_string(),
                 model: None,
                 gpu: None,
                 message: None,
+                percent: None,
             },
             EngineState::Ready => EngineStatus {
                 state: "ready".to_string(),
                 model: self.model.clone(),
                 gpu: self.gpu,
                 message: None,
+                percent: None,
             },
             EngineState::Error(message) => EngineStatus {
                 state: "error".to_string(),
                 model: None,
                 gpu: None,
                 message: Some(message.clone()),
+                percent: None,
             },
         }
     }
@@ -157,7 +179,54 @@ impl EngineStateMachine {
                 self.last_crash_at = None;
                 TransitionAction::SpawnAndLoad
             }
-            EngineState::Loading | EngineState::Ready => TransitionAction::NoOp,
+            EngineState::Downloading { .. } | EngineState::Loading | EngineState::Ready => {
+                TransitionAction::NoOp
+            }
+        }
+    }
+
+    /// Transitions into or updates `Downloading` progress while loading.
+    pub fn on_download_progress(&mut self, model: String, percent: u8) -> TransitionAction {
+        let clamped = percent.min(100);
+        match &self.state {
+            EngineState::Loading => {
+                self.state = EngineState::Downloading {
+                    model,
+                    percent: clamped,
+                };
+                TransitionAction::EmitStatus
+            }
+            EngineState::Downloading {
+                model: cur_model,
+                percent: cur_percent,
+            } => {
+                if *cur_model == model && *cur_percent == clamped {
+                    TransitionAction::NoOp
+                } else {
+                    self.state = EngineState::Downloading {
+                        model,
+                        percent: clamped,
+                    };
+                    TransitionAction::EmitStatus
+                }
+            }
+            EngineState::Stopped | EngineState::Ready | EngineState::Error(_) => {
+                TransitionAction::NoOp
+            }
+        }
+    }
+
+    /// Transitions from `Downloading` back to `Loading` once model download completes.
+    pub fn on_download_complete(&mut self) -> TransitionAction {
+        match self.state {
+            EngineState::Downloading { .. } => {
+                self.state = EngineState::Loading;
+                TransitionAction::EmitStatus
+            }
+            EngineState::Stopped
+            | EngineState::Loading
+            | EngineState::Ready
+            | EngineState::Error(_) => TransitionAction::NoOp,
         }
     }
 
@@ -170,9 +239,10 @@ impl EngineStateMachine {
                 self.gpu = Some(gpu);
                 TransitionAction::EmitStatus
             }
-            EngineState::Stopped | EngineState::Ready | EngineState::Error(_) => {
-                TransitionAction::NoOp
-            }
+            EngineState::Stopped
+            | EngineState::Downloading { .. }
+            | EngineState::Ready
+            | EngineState::Error(_) => TransitionAction::NoOp,
         }
     }
 
@@ -181,7 +251,10 @@ impl EngineStateMachine {
         match self.state {
             EngineState::Stopped => TransitionAction::NoOp,
             EngineState::Ready if id.is_some() => TransitionAction::NoOp,
-            EngineState::Loading | EngineState::Ready | EngineState::Error(_) => {
+            EngineState::Downloading { .. }
+            | EngineState::Loading
+            | EngineState::Ready
+            | EngineState::Error(_) => {
                 self.state = EngineState::Error(message);
                 self.model = None;
                 self.gpu = None;
@@ -202,7 +275,9 @@ impl EngineStateMachine {
     /// Handles an unexpected exit of an active sidecar process at `now`.
     pub fn on_unexpected_exit(&mut self, now: Instant, reason: String) -> TransitionAction {
         match self.state {
-            EngineState::Stopped | EngineState::Error(_) => TransitionAction::NoOp,
+            EngineState::Stopped | EngineState::Downloading { .. } | EngineState::Error(_) => {
+                TransitionAction::NoOp
+            }
             EngineState::Loading | EngineState::Ready => {
                 self.model = None;
                 self.gpu = None;
@@ -247,6 +322,7 @@ mod tests {
                 model: None,
                 gpu: None,
                 message: None,
+                percent: None,
             }
         );
     }
@@ -285,6 +361,7 @@ mod tests {
                 model: Some("ggml-small.bin".to_string()),
                 gpu: Some(true),
                 message: None,
+                percent: None,
             }
         );
     }
@@ -303,6 +380,7 @@ mod tests {
                 model: Some("ggml-large-v3-turbo.bin".to_string()),
                 gpu: Some(true),
                 message: None,
+                percent: None,
             }
         );
     }
@@ -323,6 +401,7 @@ mod tests {
                 model: None,
                 gpu: None,
                 message: None,
+                percent: None,
             }
         );
     }
@@ -343,6 +422,7 @@ mod tests {
                 model: None,
                 gpu: None,
                 message: None,
+                percent: None,
             }
         );
     }
@@ -509,5 +589,81 @@ mod tests {
             ]
         );
         assert_eq!(second_read, first_read);
+    }
+
+    #[test]
+    fn downloading_progress_transitions_and_suppresses_duplicate_percent() {
+        let mut sm = EngineStateMachine::new();
+        assert_eq!(sm.request_load(), TransitionAction::SpawnAndLoad);
+
+        assert_eq!(
+            sm.on_download_progress("small".to_string(), 0),
+            TransitionAction::EmitStatus
+        );
+        assert_eq!(
+            sm.state(),
+            &EngineState::Downloading {
+                model: "small".to_string(),
+                percent: 0,
+            }
+        );
+        assert_eq!(
+            sm.status_payload(),
+            EngineStatus {
+                state: "downloading".to_string(),
+                model: Some("small".to_string()),
+                gpu: None,
+                message: None,
+                percent: Some(0),
+            }
+        );
+
+        assert_eq!(
+            sm.on_download_progress("small".to_string(), 0),
+            TransitionAction::NoOp
+        );
+        assert_eq!(
+            sm.on_download_progress("small".to_string(), 42),
+            TransitionAction::EmitStatus
+        );
+        assert_eq!(sm.status_payload().percent, Some(42));
+    }
+
+    #[test]
+    fn request_load_while_downloading_is_noop() {
+        let mut sm = EngineStateMachine::new();
+        assert_eq!(sm.request_load(), TransitionAction::SpawnAndLoad);
+        assert_eq!(
+            sm.on_download_progress("small".to_string(), 15),
+            TransitionAction::EmitStatus
+        );
+        assert_eq!(sm.request_load(), TransitionAction::NoOp);
+        assert_eq!(
+            sm.state(),
+            &EngineState::Downloading {
+                model: "small".to_string(),
+                percent: 15,
+            }
+        );
+    }
+
+    #[test]
+    fn download_complete_transitions_back_to_loading() {
+        let mut sm = EngineStateMachine::new();
+        sm.request_load();
+        sm.on_download_progress("small".to_string(), 100);
+        assert_eq!(sm.on_download_complete(), TransitionAction::EmitStatus);
+        assert_eq!(sm.state(), &EngineState::Loading);
+        assert_eq!(sm.status_payload().percent, None);
+    }
+
+    #[test]
+    fn game_mode_on_while_downloading_transitions_to_stopped() {
+        let mut sm = EngineStateMachine::new();
+        sm.request_load();
+        sm.on_download_progress("small".to_string(), 55);
+        assert_eq!(sm.game_mode_on(), TransitionAction::StopSidecar);
+        assert_eq!(sm.state(), &EngineState::Stopped);
+        assert_eq!(sm.status_payload().percent, None);
     }
 }

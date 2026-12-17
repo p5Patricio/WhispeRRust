@@ -15,6 +15,7 @@ export function App() {
     model,
     gpu,
     error,
+    downloadProgress,
     gameMode,
     lastTranscript,
     isPending,
@@ -44,6 +45,12 @@ export function App() {
 
   const canLoadEngine = (status === "stopped" || status === "error") && !gameMode;
   const activeError = error ?? recordingError;
+  const downloadPercent = Math.max(
+    0,
+    Math.min(100, Math.round(downloadProgress?.percent ?? 0)),
+  );
+  const downloadModel = downloadProgress?.model ?? model ?? "model";
+  const formatMb = (bytes: number) => (bytes / (1024 * 1024)).toFixed(1);
 
   return (
     <main className="flex h-screen flex-col gap-3 overflow-y-auto bg-[#0b0c0f] p-4 text-zinc-100 select-none">
@@ -54,8 +61,45 @@ export function App() {
             WhispeRRust
           </h1>
         </div>
-        <EngineStatusBadge status={status} model={model} gpu={gpu} />
+        <EngineStatusBadge
+          status={status}
+          model={model}
+          gpu={gpu}
+          percent={downloadProgress?.percent ?? null}
+        />
       </header>
+
+      {status === "downloading" ? (
+        <section
+          aria-label="Model download progress"
+          className="rounded-xl border border-sky-500/25 bg-[#13161c] px-3.5 py-2.5"
+        >
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-sky-200">
+              Downloading {downloadModel}…
+            </span>
+            <span className="font-mono text-sky-300">
+              {downloadProgress?.total_bytes
+                ? `${formatMb(downloadProgress.downloaded_bytes)} / ${formatMb(downloadProgress.total_bytes)} MB · `
+                : ""}
+              {downloadPercent}%
+            </span>
+          </div>
+          <div
+            role="progressbar"
+            aria-label={`Downloading ${downloadModel}`}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={downloadPercent}
+            className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800"
+          >
+            <div
+              className="h-full rounded-full bg-sky-400 transition-[width] duration-150 ease-out"
+              style={{ width: `${downloadPercent}%` }}
+            />
+          </div>
+        </section>
+      ) : null}
 
       <RecordingIndicator
         isRecording={isRecording}

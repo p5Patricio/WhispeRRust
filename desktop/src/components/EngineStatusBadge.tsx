@@ -4,6 +4,7 @@ interface EngineStatusBadgeProps {
   status: EngineState;
   model: string | null;
   gpu: boolean | null;
+  percent?: number | null;
 }
 
 const STATUS_STYLES: Record<
@@ -14,6 +15,11 @@ const STATUS_STYLES: Record<
     label: "Stopped",
     pill: "border-zinc-700/80 bg-zinc-800/70 text-zinc-300",
     dot: "bg-zinc-400",
+  },
+  downloading: {
+    label: "Downloading model",
+    pill: "border-sky-500/30 bg-sky-500/10 text-sky-300",
+    dot: "bg-sky-400 animate-pulse",
   },
   loading: {
     label: "Loading",
@@ -32,8 +38,18 @@ const STATUS_STYLES: Record<
   },
 };
 
-export function EngineStatusBadge({ status, model, gpu }: EngineStatusBadgeProps) {
+export function EngineStatusBadge({
+  status,
+  model,
+  gpu,
+  percent,
+}: EngineStatusBadgeProps) {
   const style = STATUS_STYLES[status];
+  const clampedPercent = Math.max(0, Math.min(100, Math.round(percent ?? 0)));
+  const label =
+    status === "downloading"
+      ? `Downloading model\u2026 ${clampedPercent}%`
+      : style.label;
 
   return (
     <div className="flex items-center gap-2">
@@ -48,7 +64,7 @@ export function EngineStatusBadge({ status, model, gpu }: EngineStatusBadgeProps
         className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium tracking-wide ${style.pill}`}
       >
         <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
-        {style.label}
+        {label}
       </span>
     </div>
   );
