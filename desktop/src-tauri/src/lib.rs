@@ -6,6 +6,7 @@ pub mod hotkeys;
 pub mod injection;
 pub mod job;
 pub mod models;
+pub mod overlay;
 pub mod recording;
 pub mod resolver;
 pub mod sidecar;
@@ -22,6 +23,7 @@ use crate::config::Config;
 use crate::history::{HistoryEntry, HistoryWorker};
 use crate::hotkeys::{CancelShortcutController, HotkeyStateMachine};
 use crate::injection::{InjectionWorker, UtteranceGate};
+use crate::overlay::{OverlayController, OverlayStateEvent, OVERLAY_WINDOW_LABEL};
 use crate::sidecar::{EventSink, SidecarConfig, SidecarManager};
 use crate::sounds::SoundController;
 use crate::state::{
@@ -35,6 +37,7 @@ pub struct TauriEventSink {
     injector: InjectionWorker,
     gate: Arc<UtteranceGate>,
     sounds: Arc<SoundController>,
+    overlay: Arc<OverlayController>,
 }
 
 impl TauriEventSink {
@@ -43,12 +46,14 @@ impl TauriEventSink {
         injector: InjectionWorker,
         gate: Arc<UtteranceGate>,
         sounds: Arc<SoundController>,
+        overlay: Arc<OverlayController>,
     ) -> Self {
         Self {
             app,
             injector,
             gate,
             sounds,
+            overlay,
         }
     }
 }
@@ -56,6 +61,7 @@ impl TauriEventSink {
 impl EventSink for TauriEventSink {
     fn emit_status(&self, status: EngineStatus) {
         self.sounds.on_status(&status);
+        self.overlay.on_engine_status(&status);
         #[cfg(desktop)]
         crate::tray::update_tray(&self.app, &status);
         if let Err(err) = self.app.emit("engine-status", status) {
@@ -73,6 +79,7 @@ impl EventSink for TauriEventSink {
         if self.gate.is_cancelled(event.id) {
             return;
         }
+        self.overlay.on_transcript(&event, &self.gate);
         self.injector.enqueue(event.clone());
         if let Err(err) = self.app.emit("transcript", event) {
             eprintln!("[whisperkey] failed to emit transcript: {err}");
@@ -81,6 +88,7 @@ impl EventSink for TauriEventSink {
 
     fn emit_recording(&self, event: RecordingEvent) {
         self.sounds.on_recording(event);
+        self.overlay.on_recording(event, &self.gate);
         if let Err(err) = self.app.emit("recording", event) {
             eprintln!("[whisperkey] failed to emit recording: {err}");
         }
@@ -88,6 +96,7 @@ impl EventSink for TauriEventSink {
 
     fn emit_recording_cancelled(&self) {
         self.sounds.on_recording_cancelled();
+        self.overlay.on_recording_cancelled();
         if let Err(err) = self.app.emit("recording-cancelled", ()) {
             eprintln!("[whisperkey] failed to emit recording-cancelled: {err}");
         }
@@ -95,6 +104,7 @@ impl EventSink for TauriEventSink {
 
     fn emit_hotkey_error(&self, event: HotkeyErrorEvent) {
         self.sounds.on_hotkey_error();
+        self.overlay.on_hotkey_error();
         if let Err(err) = self.app.emit("hotkey-error", event) {
             eprintln!("[whisperkey] failed to emit hotkey-error: {err}");
         }
@@ -106,6 +116,7 @@ impl EventSink for TauriEventSink {
         }
         eprintln!("[whisperkey] transcription error for chunk {id}: {message}");
         self.sounds.on_transcription_error(id, &self.gate);
+        self.overlay.on_transcription_error(id, &self.gate);
     }
 
     fn log_stderr(&self, line: &str) {
@@ -181,6 +192,12 @@ async fn clear_history(history: State<'_, Arc<HistoryWorker>>) -> Result<(), Str
 #[tauri::command]
 fn engine_status(manager: State<'_, SidecarManager>) -> EngineStatus {
     manager.status()
+}
+
+/// Returns the current overlay pill state snapshot for initial overlay hydration.
+#[tauri::command]
+fn get_overlay_state(overlay: State<'_, Arc<OverlayController>>) -> OverlayStateEvent {
+    overlay.current_snapshot()
 }
 
 /// Shows, unminimizes, and focuses the main application window.
@@ -357,11 +374,16 @@ pub fn run() {
                     injector_history.enqueue_entry(full_text);
                 },
             );
+            let overlay = Arc::new(OverlayController::new(
+                app.handle().clone(),
+                app_config.overlay.clone(),
+            ));
             let sink = Arc::new(TauriEventSink::new(
                 app.handle().clone(),
                 injector,
                 Arc::clone(&utterance_gate),
                 Arc::clone(&sounds),
+                Arc::clone(&overlay),
             ));
 
             let (model_name, language, initial_prompt) = sidecar_runtime_params(&app_config);
@@ -407,6 +429,7 @@ pub fn run() {
 
             app.manage(Mutex::new(app_config));
             app.manage(sounds);
+            app.manage(overlay);
             app.manage(history);
             app.manage(startup_errors);
             app.manage(utterance_gate);
@@ -430,17 +453,21 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" {
+            let label = window.label();
+            if label == "main" || label == OVERLAY_WINDOW_LABEL {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
-                    if let Err(err) = window.hide() {
-                        eprintln!("[whisperkey] failed to hide main window: {err}");
+                    if label == "main" {
+                        if let Err(err) = window.hide() {
+                            eprintln!("[whisperkey] failed to hide main window: {err}");
+                        }
                     }
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             engine_status,
+            get_overlay_state,
             engine_load,
             game_mode_on,
             game_mode_off,

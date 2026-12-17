@@ -45,10 +45,43 @@ pub struct TranscriptEvent {
     pub is_final: bool,
 }
 
+/// Trigger mode for an active recording session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordingMode {
+    #[default]
+    Ptt,
+    Toggle,
+}
+
 /// Serializable payload emitted via the `recording` event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RecordingEvent {
     pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RecordingMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+}
+
+impl RecordingEvent {
+    /// Creates an active recording event with trigger mode and utterance epoch.
+    pub fn started(mode: RecordingMode, epoch: u64) -> Self {
+        Self {
+            active: true,
+            mode: Some(mode),
+            epoch: Some(epoch),
+        }
+    }
+
+    /// Creates an inactive recording event.
+    pub fn stopped() -> Self {
+        Self {
+            active: false,
+            mode: None,
+            epoch: None,
+        }
+    }
 }
 
 /// Serializable payload emitted via the `hotkey-error` event.

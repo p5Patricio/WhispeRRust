@@ -7,7 +7,7 @@ use wk_audio::{AudioChunk, Recorder, TARGET_SAMPLE_RATE};
 
 use crate::injection::UtteranceGate;
 use crate::sidecar::{EventSink, SidecarError, SidecarManager, SidecarTranscriber};
-use crate::state::{HotkeyErrorEvent, RecordingEvent};
+use crate::state::{HotkeyErrorEvent, RecordingEvent, RecordingMode};
 
 /// Abstraction over microphone capture so command handlers can be unit tested without hardware.
 pub trait AudioCapture: Send + Sync {
@@ -83,26 +83,37 @@ impl ChunkTranscriber for SidecarTranscriber {
     }
 }
 
-/// Starts microphone capture only when the inference engine is `Ready`, emitting `{ active: true }`.
-pub fn start_recording(
+/// Starts microphone capture only when the inference engine is `Ready`, emitting `{ active: true }` with mode.
+pub fn start_recording_with_mode(
     recorder: &impl AudioCapture,
     engine: &impl ChunkTranscriber,
     sink: &dyn EventSink,
     gate: &UtteranceGate,
+    mode: RecordingMode,
 ) -> Result<(), String> {
     if !engine.is_ready() {
         return Err("Cannot start recording: inference engine is not ready.".to_string());
     }
     let epoch = gate.begin_utterance();
     recorder.start_with_epoch(epoch)?;
-    sink.emit_recording(RecordingEvent { active: true });
+    sink.emit_recording(RecordingEvent::started(mode, epoch));
     Ok(())
+}
+
+/// Starts microphone capture only when the inference engine is `Ready`, defaulting to PTT mode.
+pub fn start_recording(
+    recorder: &impl AudioCapture,
+    engine: &impl ChunkTranscriber,
+    sink: &dyn EventSink,
+    gate: &UtteranceGate,
+) -> Result<(), String> {
+    start_recording_with_mode(recorder, engine, sink, gate, RecordingMode::Ptt)
 }
 
 /// Stops microphone capture (flushing any final audio chunk) and emits `{ active: false }`.
 pub fn stop_recording(recorder: &impl AudioCapture, sink: &dyn EventSink) -> Result<(), String> {
     recorder.stop()?;
-    sink.emit_recording(RecordingEvent { active: false });
+    sink.emit_recording(RecordingEvent::stopped());
     Ok(())
 }
 
@@ -118,7 +129,7 @@ pub fn cancel_recording(
     gate.cancel_current();
     match recorder.cancel() {
         Ok(()) => {
-            sink.emit_recording(RecordingEvent { active: false });
+            sink.emit_recording(RecordingEvent::stopped());
             sink.emit_recording_cancelled();
             Ok(())
         }
@@ -131,7 +142,7 @@ pub fn cancel_recording(
                     "Failed to cancel recording ({cancel_err}); fallback stop also failed ({stop_err})."
                 ),
             };
-            sink.emit_recording(RecordingEvent { active: false });
+            sink.emit_recording(RecordingEvent::stopped());
             sink.emit_hotkey_error(HotkeyErrorEvent {
                 message: message.clone(),
             });
@@ -362,8 +373,8 @@ mod tests {
         assert_eq!(
             *sink.recording_events.lock().unwrap(),
             vec![
-                RecordingEvent { active: true },
-                RecordingEvent { active: false },
+                RecordingEvent::started(RecordingMode::Ptt, 1),
+                RecordingEvent::stopped(),
             ]
         );
     }
@@ -454,8 +465,8 @@ mod tests {
         assert_eq!(
             *sink.recording_events.lock().unwrap(),
             vec![
-                RecordingEvent { active: true },
-                RecordingEvent { active: false },
+                RecordingEvent::started(RecordingMode::Ptt, 1),
+                RecordingEvent::stopped(),
             ]
         );
         assert_eq!(sink.cancelled_count.load(Ordering::SeqCst), 1);
@@ -529,8 +540,8 @@ mod tests {
         assert_eq!(
             *sink.recording_events.lock().unwrap(),
             vec![
-                RecordingEvent { active: true },
-                RecordingEvent { active: false },
+                RecordingEvent::started(RecordingMode::Ptt, 1),
+                RecordingEvent::stopped(),
             ]
         );
         assert_eq!(sink.cancelled_count.load(Ordering::SeqCst), 0);
@@ -568,8 +579,8 @@ mod tests {
         assert_eq!(
             *sink.recording_events.lock().unwrap(),
             vec![
-                RecordingEvent { active: true },
-                RecordingEvent { active: false },
+                RecordingEvent::started(RecordingMode::Ptt, 1),
+                RecordingEvent::stopped(),
             ]
         );
 

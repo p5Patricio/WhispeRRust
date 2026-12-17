@@ -16,7 +16,7 @@ use crate::config::{HotkeysConfig, ToggleKey};
 use crate::injection::UtteranceGate;
 use crate::recording;
 use crate::sidecar::{EventSink, SidecarTranscriber};
-use crate::state::{HotkeyErrorEvent, StartupErrors};
+use crate::state::{HotkeyErrorEvent, RecordingMode, StartupErrors};
 
 /// Logical hotkey identifiers supported by WhispeRRust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +135,15 @@ impl HotkeyStateMachine {
     /// Resets any active recording mode back to idle without altering key-down tracking.
     pub fn reset_active(&mut self) {
         self.mode = ActiveMode::Idle;
+    }
+
+    /// Returns the active [`RecordingMode`] if a recording is currently in progress.
+    pub fn active_mode(&self) -> Option<RecordingMode> {
+        match self.mode {
+            ActiveMode::Idle => None,
+            ActiveMode::Ptt => Some(RecordingMode::Ptt),
+            ActiveMode::Toggle => Some(RecordingMode::Toggle),
+        }
     }
 }
 
@@ -427,7 +436,7 @@ impl CancelShortcutController {
 
 #[derive(Debug, Clone, Copy)]
 enum HotkeyWork {
-    Start,
+    Start(RecordingMode),
     Stop,
     Cancel,
     ToggleModel,
@@ -602,12 +611,13 @@ pub fn register_hotkeys(
         .spawn(move || {
             while let Ok(work) = rx.recv() {
                 match work {
-                    HotkeyWork::Start => {
-                        match recording::start_recording(
+                    HotkeyWork::Start(mode) => {
+                        match recording::start_recording_with_mode(
                             recorder.as_ref(),
                             &worker_transcriber,
                             sink.as_ref(),
                             &worker_gate,
+                            mode,
                         ) {
                             Ok(()) => worker_cancel_ctrl.enable(&worker_app),
                             Err(err) => {
@@ -677,14 +687,15 @@ pub fn register_hotkeys(
             };
 
             let engine_ready = handler_transcriber.is_ready();
-            let action = {
+            let (action, started_mode) = {
                 let mut guard = handler_sm.lock().expect("hotkey state mutex poisoned");
-                guard.handle(hotkey_id, key_state, engine_ready)
+                let action = guard.handle(hotkey_id, key_state, engine_ready);
+                (action, guard.active_mode())
             };
 
             match action {
                 HotkeyAction::Start => {
-                    let _ = tx.send(HotkeyWork::Start);
+                    let _ = tx.send(HotkeyWork::Start(started_mode.unwrap_or(RecordingMode::Ptt)));
                 }
                 HotkeyAction::Stop => {
                     let _ = tx.send(HotkeyWork::Stop);
@@ -1196,5 +1207,49 @@ mod tests {
             store.push(err);
         }
         assert_eq!(store.list().len(), 2);
+    }
+
+    #[test]
+    fn active_mode_tracks_ptt_and_toggle_and_clears_on_stop_cancel_or_reset() {
+        let mut sm = HotkeyStateMachine::new();
+        assert_eq!(sm.active_mode(), None);
+
+        assert_eq!(
+            sm.handle(HotkeyId::Ptt, KeyState::Pressed, true),
+            HotkeyAction::Start
+        );
+        assert_eq!(sm.active_mode(), Some(RecordingMode::Ptt));
+        assert_eq!(
+            sm.handle(HotkeyId::Ptt, KeyState::Released, true),
+            HotkeyAction::Stop
+        );
+        assert_eq!(sm.active_mode(), None);
+
+        assert_eq!(
+            sm.handle(HotkeyId::Toggle, KeyState::Pressed, true),
+            HotkeyAction::Start
+        );
+        assert_eq!(
+            sm.handle(HotkeyId::Toggle, KeyState::Released, true),
+            HotkeyAction::Ignore
+        );
+        assert_eq!(sm.active_mode(), Some(RecordingMode::Toggle));
+        assert_eq!(
+            sm.handle(HotkeyId::Cancel, KeyState::Pressed, true),
+            HotkeyAction::Cancel
+        );
+        assert_eq!(sm.active_mode(), None);
+
+        assert_eq!(
+            sm.handle(HotkeyId::Toggle, KeyState::Pressed, true),
+            HotkeyAction::Start
+        );
+        assert_eq!(
+            sm.handle(HotkeyId::Toggle, KeyState::Released, true),
+            HotkeyAction::Ignore
+        );
+        assert_eq!(sm.active_mode(), Some(RecordingMode::Toggle));
+        sm.reset_active();
+        assert_eq!(sm.active_mode(), None);
     }
 }

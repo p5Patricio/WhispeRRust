@@ -329,9 +329,12 @@ mod tests {
         let active_epoch = gate.begin_utterance();
         let active_id = UtteranceGate::encode_chunk_id(active_epoch, 0);
 
-        controller.on_recording(RecordingEvent { active: true });
+        controller.on_recording(RecordingEvent::started(
+            crate::state::RecordingMode::Ptt,
+            1,
+        ));
         beeper.wait_for_len(1);
-        controller.on_recording(RecordingEvent { active: false });
+        controller.on_recording(RecordingEvent::stopped());
         beeper.wait_for_len(2);
         controller.on_status(&status("ready"));
         beeper.wait_for_len(4);
@@ -366,7 +369,7 @@ mod tests {
         let beeper = RecordingBeeper::default();
         let controller = SoundController::with_beeper(true, beeper.clone());
 
-        controller.on_recording(RecordingEvent { active: false });
+        controller.on_recording(RecordingEvent::stopped());
         controller.on_recording_cancelled();
         drop(controller);
 
@@ -381,8 +384,11 @@ mod tests {
         let active_id = UtteranceGate::encode_chunk_id(gate.begin_utterance(), 0);
 
         assert!(!controller.is_enabled());
-        controller.on_recording(RecordingEvent { active: true });
-        controller.on_recording(RecordingEvent { active: false });
+        controller.on_recording(RecordingEvent::started(
+            crate::state::RecordingMode::Ptt,
+            1,
+        ));
+        controller.on_recording(RecordingEvent::stopped());
         controller.on_recording_cancelled();
         controller.on_status(&status("ready"));
         controller.on_utterance_done();

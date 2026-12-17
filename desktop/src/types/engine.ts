@@ -28,8 +28,27 @@ export interface TranscriptEventPayload {
   is_final?: boolean;
 }
 
+export type RecordingMode = "ptt" | "toggle";
+
 export interface RecordingEventPayload {
   active: boolean;
+  mode?: RecordingMode | null;
+  epoch?: number | null;
+}
+
+export type OverlayStateName =
+  | "listening"
+  | "recording"
+  | "transcribing"
+  | "preparing"
+  | "cancelled"
+  | "error"
+  | "hidden";
+
+export interface OverlayStateEventPayload {
+  state: OverlayStateName;
+  text: string;
+  elapsed_s: number | null;
 }
 
 export interface HotkeyErrorEventPayload {
