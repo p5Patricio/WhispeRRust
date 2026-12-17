@@ -364,6 +364,53 @@ pub fn validate_toggle_shortcut(toggle: &ToggleKey) -> Result<(), String> {
     }
 }
 
+/// Validates that all configured hotkeys parse cleanly and no two active hotkeys collide.
+pub fn validate_no_duplicate_hotkeys(hotkeys_cfg: &HotkeysConfig) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        let (_resolved, errors) = resolve_configured_shortcuts(hotkeys_cfg);
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        Ok(())
+    }
+    #[cfg(not(desktop))]
+    {
+        let mut seen: Vec<(&'static str, String)> = Vec::new();
+        let toggle_str = match &hotkeys_cfg.toggle {
+            ToggleKey::Single(s) => s.trim().to_ascii_lowercase(),
+            ToggleKey::Combo(keys) => keys
+                .iter()
+                .map(|k| k.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join("+"),
+        };
+        for (name, val) in [
+            ("hotkeys.ptt", hotkeys_cfg.ptt.trim().to_ascii_lowercase()),
+            ("hotkeys.toggle", toggle_str),
+            (
+                "hotkeys.load_model_key",
+                hotkeys_cfg.load_model_key.trim().to_ascii_lowercase(),
+            ),
+            (
+                "hotkeys.cancel",
+                hotkeys_cfg.cancel.trim().to_ascii_lowercase(),
+            ),
+        ] {
+            if val.is_empty() {
+                continue;
+            }
+            if let Some((prev, _)) = seen.iter().find(|(_, s)| *s == val) {
+                return Err(format!(
+                    "Duplicate hotkey '{val}' configured for {name} (conflicts with {prev})"
+                ));
+            }
+            seen.push((name, val));
+        }
+        Ok(())
+    }
+}
+
 /// Dynamically registers and unregisters the `hotkeys.cancel` shortcut so it only captures keys while recording.
 #[derive(Clone, Default)]
 pub struct CancelShortcutController {
@@ -1251,5 +1298,28 @@ mod tests {
         assert_eq!(sm.active_mode(), Some(RecordingMode::Toggle));
         sm.reset_active();
         assert_eq!(sm.active_mode(), None);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn validate_no_duplicate_hotkeys_rejects_duplicates_and_accepts_distinct_or_disabled() {
+        let valid = HotkeysConfig::default();
+        validate_no_duplicate_hotkeys(&valid).expect("default hotkeys should be distinct");
+
+        let both_disabled = HotkeysConfig {
+            cancel: String::new(),
+            load_model_key: String::new(),
+            ..Default::default()
+        };
+        validate_no_duplicate_hotkeys(&both_disabled)
+            .expect("empty optional hotkeys should not collide");
+
+        let dup_alias = HotkeysConfig {
+            cancel: "escape".to_string(),
+            load_model_key: "esc".to_string(),
+            ..Default::default()
+        };
+        let err = validate_no_duplicate_hotkeys(&dup_alias).unwrap_err();
+        assert!(err.contains("Duplicate"), "err: {err}");
     }
 }

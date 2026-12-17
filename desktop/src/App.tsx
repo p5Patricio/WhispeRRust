@@ -1,15 +1,21 @@
+import { useEffect, useState } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { EngineStatusBadge } from "./components/EngineStatusBadge";
 import { GameModeToggle } from "./components/GameModeToggle";
-import { HistoryCard } from "./components/HistoryCard";
 import { HoldToTalkButton } from "./components/HoldToTalkButton";
 import { HotkeyHint } from "./components/HotkeyHint";
 import { RecordingIndicator } from "./components/RecordingIndicator";
+import { SettingsView } from "./components/SettingsView";
 import { TranscriptCard } from "./components/TranscriptCard";
 import { useEngine } from "./hooks/useEngine";
 import { useHistory } from "./hooks/useHistory";
 import { useRecording } from "./hooks/useRecording";
 
+type ActiveView = "main" | "settings";
+
 export function App() {
+  const [activeView, setActiveView] = useState<ActiveView>("main");
+
   const {
     status,
     model,
@@ -43,6 +49,48 @@ export function App() {
     clearHistory,
   } = useHistory();
 
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: UnlistenFn | undefined;
+
+    async function subscribe() {
+      try {
+        const fn = await listen("open-settings", () => {
+          if (!cancelled) {
+            setActiveView("settings");
+          }
+        });
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      } catch {
+        // Ignore outside Tauri runtime.
+      }
+    }
+
+    void subscribe();
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  if (activeView === "settings") {
+    return (
+      <SettingsView
+        historyEntries={historyEntries}
+        isHistoryLoading={isHistoryLoading}
+        isHistoryClearing={isHistoryClearing}
+        historyError={historyError}
+        onClearHistory={() => void clearHistory()}
+        onBack={() => setActiveView("main")}
+      />
+    );
+  }
+
   const canLoadEngine = (status === "stopped" || status === "error") && !gameMode;
   const activeError = error ?? recordingError;
   const downloadPercent = Math.max(
@@ -61,12 +109,21 @@ export function App() {
             WhispeRRust
           </h1>
         </div>
-        <EngineStatusBadge
-          status={status}
-          model={model}
-          gpu={gpu}
-          percent={downloadProgress?.percent ?? null}
-        />
+        <div className="flex items-center gap-2">
+          <EngineStatusBadge
+            status={status}
+            model={model}
+            gpu={gpu}
+            percent={downloadProgress?.percent ?? null}
+          />
+          <button
+            type="button"
+            onClick={() => setActiveView("settings")}
+            className="cursor-pointer rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/[0.08]"
+          >
+            Settings
+          </button>
+        </div>
       </header>
 
       {status === "downloading" ? (
@@ -143,14 +200,6 @@ export function App() {
       ) : null}
 
       <TranscriptCard transcript={lastTranscript} />
-
-      <HistoryCard
-        entries={historyEntries}
-        isLoading={isHistoryLoading}
-        isClearing={isHistoryClearing}
-        error={historyError}
-        onClear={() => void clearHistory()}
-      />
     </main>
   );
 }

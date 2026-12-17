@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -103,6 +104,37 @@ fn select_input_device(host: &cpal::Host, device_name: Option<&str>) -> Result<c
     host.default_input_device().ok_or(AudioError::NoInputDevice)
 }
 
+/// Trims, drops empty entries, and deduplicates audio device names while preserving first-seen order.
+pub fn deduplicate_device_names<I, S>(names: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for raw in names {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let owned = trimmed.to_string();
+        if seen.insert(owned.clone()) {
+            result.push(owned);
+        }
+    }
+    result
+}
+
+/// Lists available audio input device names from the default `cpal` host.
+pub fn list_input_devices() -> Result<Vec<String>> {
+    let host = cpal::default_host();
+    let devices = host
+        .input_devices()
+        .map_err(|e| AudioError::StreamBuild(e.to_string()))?;
+    let names = devices.filter_map(|dev| dev.name().ok());
+    Ok(deduplicate_device_names(names))
+}
+
 fn build_typed_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -131,4 +163,30 @@ where
             None,
         )
         .map_err(|e| AudioError::StreamBuild(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deduplicate_device_names;
+
+    #[test]
+    fn deduplicate_device_names_preserves_order_trims_and_skips_blank() {
+        let input = [
+            "  Microphone (Realtek)  ",
+            "",
+            "   ",
+            "Headset Mic",
+            "Microphone (Realtek)",
+            "USB Condenser",
+            "  Headset Mic ",
+        ];
+        assert_eq!(
+            deduplicate_device_names(input),
+            vec![
+                "Microphone (Realtek)".to_string(),
+                "Headset Mic".to_string(),
+                "USB Condenser".to_string(),
+            ]
+        );
+    }
 }

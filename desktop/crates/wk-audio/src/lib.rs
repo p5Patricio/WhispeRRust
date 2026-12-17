@@ -9,6 +9,7 @@ pub mod resample;
 pub mod ring;
 pub mod vad;
 
+pub use capture::{deduplicate_device_names, list_input_devices};
 pub use chunker::{AudioChunk, AudioChunker, ChunkerConfig};
 pub use config::{AudioConfig, TARGET_SAMPLE_RATE};
 pub use error::{AudioError, Result};

@@ -45,7 +45,7 @@ pub enum TrayMenuAction {
     LoadModel,
     GameMode,
     Show,
-    /// Shows the main window for now, because the dedicated settings view is implemented in a later task (S8).
+    /// Shows the main window and switches to the settings view.
     Settings,
     Quit,
 }
@@ -250,8 +250,7 @@ fn handle_menu_event(app: &AppHandle, menu_id: &str) {
             }
         }
         TrayMenuAction::Settings => {
-            // Settings view will be implemented in S8; show the main window for now.
-            if let Err(err) = crate::show_main_window(app) {
+            if let Err(err) = crate::open_settings_view(app) {
                 emit_tray_error(app, err);
             }
         }

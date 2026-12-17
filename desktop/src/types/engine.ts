@@ -107,3 +107,35 @@ export interface WhispeRRustConfig {
     vad: boolean;
   };
 }
+
+export interface ModelOptionInfo {
+  name: string;
+  downloaded: boolean;
+}
+
+export interface ModelsOverview {
+  auto_resolved_model: string;
+  models: ModelOptionInfo[];
+}
+
+export interface AudioDeviceOption {
+  value: string;
+  label: string;
+}
+
+export interface SaveConfigOutcome {
+  restart_required: string[];
+  next_load_changes: string[];
+}
+
+export interface HotkeyFieldErrors {
+  ptt: string | null;
+  toggle: string | null;
+  cancel: string | null;
+  load_model_key: string | null;
+}
+
+export interface SystemInfo {
+  version: string;
+  config_path: string;
+}

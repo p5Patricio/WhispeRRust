@@ -1,5 +1,6 @@
 //! Tauri desktop application entry point and IPC command handlers.
 
+pub mod autostart;
 pub mod config;
 pub mod history;
 pub mod hotkeys;
@@ -9,6 +10,7 @@ pub mod models;
 pub mod overlay;
 pub mod recording;
 pub mod resolver;
+pub mod settings;
 pub mod sidecar;
 pub mod sounds;
 pub mod state;
@@ -19,11 +21,14 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use wk_audio::{AudioConfig, Recorder};
 
-use crate::config::Config;
+use crate::config::{Config, HotkeysConfig};
 use crate::history::{HistoryEntry, HistoryWorker};
 use crate::hotkeys::{CancelShortcutController, HotkeyStateMachine};
 use crate::injection::{InjectionWorker, UtteranceGate};
 use crate::overlay::{OverlayController, OverlayStateEvent, OVERLAY_WINDOW_LABEL};
+use crate::settings::{
+    AudioDeviceOption, HotkeyFieldErrors, ModelsOverview, SaveConfigOutcome, SystemInfo,
+};
 use crate::sidecar::{EventSink, SidecarConfig, SidecarManager};
 use crate::sounds::SoundController;
 use crate::state::{
@@ -141,24 +146,138 @@ fn sidecar_runtime_params(cfg: &Config) -> (String, Option<String>, Option<Strin
     (cfg.model.name.clone(), language, initial_prompt)
 }
 
-/// Validates and writes a new application configuration to disk.
-///
-/// Hotkey and notification sound changes saved this way apply on the next application start.
+/// Validates and writes a new application configuration to disk, returning which changes require a restart or next model load.
 #[tauri::command]
 fn save_config(
+    app: AppHandle,
     new_config: Config,
     config: State<'_, Mutex<Config>>,
     manager: State<'_, SidecarManager>,
-) -> Result<(), String> {
+) -> Result<SaveConfigOutcome, String> {
     config::validate_config(&new_config)?;
+    hotkeys::validate_no_duplicate_hotkeys(&new_config.hotkeys)?;
+    let old_config = {
+        let guard = config
+            .lock()
+            .map_err(|_| "configuration state lock poisoned".to_string())?;
+        guard.clone()
+    };
     config::write_config(&new_config)?;
+    let outcome = settings::diff_config_changes(&old_config, &new_config);
     let (model_name, language, initial_prompt) = sidecar_runtime_params(&new_config);
-    let mut guard = config
-        .lock()
-        .map_err(|_| "configuration state lock poisoned".to_string())?;
-    *guard = new_config;
+    {
+        let mut guard = config
+            .lock()
+            .map_err(|_| "configuration state lock poisoned".to_string())?;
+        *guard = new_config;
+    }
     manager.update_runtime_config(model_name, language, initial_prompt);
+    if let Err(err) = app.emit("config-updated", ()) {
+        eprintln!("[whisperkey] failed to emit config-updated: {err}");
+    }
+    Ok(outcome)
+}
+
+/// Validates a single hotkey specification string using the global shortcut parser.
+#[tauri::command]
+fn validate_hotkey(key: String) -> Result<(), String> {
+    hotkeys::validate_shortcut(&key)
+}
+
+/// Validates all configurable hotkey fields and returns per-field syntax or conflict errors.
+#[tauri::command]
+fn validate_hotkeys(hotkeys: HotkeysConfig) -> HotkeyFieldErrors {
+    settings::validate_hotkey_fields(&hotkeys)
+}
+
+/// Resolves `"auto"` via GPU VRAM and returns download availability for each Whisper model option.
+#[tauri::command]
+async fn get_models_overview() -> Result<ModelsOverview, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let home = resolver::default_home_dir();
+        let vram = models::NvidiaSmiVramDetector;
+        settings::get_models_overview_in(&home, &vram)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Lists available audio input devices with `"System default"` prepended.
+#[tauri::command]
+async fn list_audio_input_devices() -> Result<Vec<AudioDeviceOption>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        wk_audio::list_input_devices()
+            .map(settings::map_input_devices)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Returns whether WhispeRRust is configured to launch automatically on Windows sign-in.
+#[tauri::command]
+fn get_autostart() -> Result<bool, String> {
+    autostart::get_autostart()
+}
+
+/// Enables or disables automatic WhispeRRust launch on Windows sign-in.
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<(), String> {
+    autostart::set_autostart(enabled)
+}
+
+/// Returns read-only application version and config file path metadata.
+#[tauri::command]
+fn get_system_info(app: AppHandle) -> SystemInfo {
+    let config_path = config::default_config_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    SystemInfo {
+        version: app.package_info().version.to_string(),
+        config_path,
+    }
+}
+
+/// Opens the directory containing `config.toml` in the OS file explorer.
+#[tauri::command]
+fn open_config_folder() -> Result<(), String> {
+    let path = config::default_config_path()
+        .ok_or_else(|| "APPDATA environment variable is not set".to_string())?;
+    let folder = path
+        .parent()
+        .ok_or_else(|| "config path has no parent directory".to_string())?;
+    std::fs::create_dir_all(folder)
+        .map_err(|e| format!("failed to create config directory '{}': {e}", folder.display()))?;
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(folder);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(folder);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(folder);
+        c
+    };
+
+    cmd.spawn()
+        .map_err(|e| format!("failed to open config folder '{}': {e}", folder.display()))?;
     Ok(())
+}
+
+/// Stops any active recording and relaunches WhispeRRust so startup-only settings take effect.
+#[tauri::command]
+async fn restart_app(app: AppHandle) {
+    let _ = stop_active_recording_if_needed(&app).await;
+    app.restart();
 }
 
 /// Returns non-fatal errors collected during application setup (such as hotkey registration failures).
@@ -223,6 +342,13 @@ pub(crate) fn show_main_window(app: &AppHandle) -> Result<(), String> {
             errors.join(", ")
         ))
     }
+}
+
+/// Shows the main window and asks the frontend to switch to the Settings view.
+pub(crate) fn open_settings_view(app: &AppHandle) -> Result<(), String> {
+    show_main_window(app)?;
+    app.emit("open-settings", ())
+        .map_err(|e| format!("failed to emit open-settings: {e}"))
 }
 
 /// Stops any active recording, disables the cancel shortcut, and resets hotkey state.
@@ -475,6 +601,15 @@ pub fn run() {
             recording_stop,
             get_config,
             save_config,
+            validate_hotkey,
+            validate_hotkeys,
+            get_models_overview,
+            list_audio_input_devices,
+            get_autostart,
+            set_autostart,
+            get_system_info,
+            open_config_folder,
+            restart_app,
             get_startup_errors,
             get_history,
             clear_history,

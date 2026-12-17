@@ -182,6 +182,11 @@ pub fn config_path_in(base_dir: &Path) -> PathBuf {
     base_dir.join("WhispeRRust").join("config.toml")
 }
 
+/// Returns the canonical WhispeRRust config file path under `%APPDATA%`, if `APPDATA` is set.
+pub fn default_config_path() -> Option<PathBuf> {
+    default_appdata_dir().map(|base| config_path_in(&base))
+}
+
 /// Returns the legacy Python WhisperKey config file path under `base_dir`.
 pub fn python_config_path_in(base_dir: &Path) -> PathBuf {
     base_dir.join("WhisperKey").join("config.toml")
@@ -280,6 +285,15 @@ fn validate_overlay_opacity(opacity: f64) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_overlay_font_size(font_size: i64) -> Result<(), String> {
+    if font_size < 1 {
+        return Err(format!(
+            "overlay.font_size must be a positive integer, got {font_size}"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_ptt(ptt: &str) -> Result<(), String> {
     if ptt.trim().is_empty() {
         return Err(format!(
@@ -354,6 +368,7 @@ pub fn validate_config(config: &Config) -> Result<(), String> {
     validate_beam_size(config.transcription.beam_size)?;
     validate_overlay_position(&config.overlay.position)?;
     validate_overlay_opacity(config.overlay.opacity)?;
+    validate_overlay_font_size(config.overlay.font_size)?;
     validate_ptt(&config.hotkeys.ptt)?;
     validate_toggle(&config.hotkeys.toggle)?;
     validate_cancel(&config.hotkeys.cancel)?;
@@ -1429,5 +1444,15 @@ load_model_key = "shift"
             1,
             "second launch must not create another backup"
         );
+    }
+
+    #[test]
+    fn validation_rejects_non_positive_overlay_font_size() {
+        for bad_size in [0, -4] {
+            let mut cfg = Config::default();
+            cfg.overlay.font_size = bad_size;
+            let err = validate_config(&cfg).unwrap_err();
+            assert!(err.contains("overlay.font_size"), "err: {err}");
+        }
     }
 }
