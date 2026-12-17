@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WhispeRRust — UI mockup</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  /* Tokens taken from the logo: keycap night, cyan to blue stroke. */
+  :root {
+    --night: #0D111C;      /* app background, same as the icon tile */
+    --deck: #131A2B;       /* raised surfaces */
+    --rim: #22304D;        /* hairlines and keycap edges */
+    --ink: #E6EDFB;        /* primary text */
+    --mist: #8A96B0;       /* secondary text */
+    --cyan: #00E5FF;
+    --blue: #1E6FFF;
+    --ok: #22C55E;
+    --warn: #FBBF24;
+    --bad: #F87171;
+    --stroke: linear-gradient(180deg, var(--cyan), var(--blue));
+    --font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    --font-display: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: #05070C;
+    color: var(--ink);
+    font: 14px/1.5 var(--font);
+    display: grid;
+    place-items: center;
+    gap: 16px;
+    padding: 24px;
+  }
+  .switcher { display: flex; gap: 6px; color: var(--mist); font-size: 13px; align-items: center; }
+  .switcher button {
+    background: var(--deck); color: var(--ink); border: 1px solid var(--rim);
+    border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer;
+  }
+  .switcher button[aria-pressed="true"] { border-color: var(--cyan); }
+
+  /* Window */
+  .win {
+    width: 920px; height: 620px;
+    background: var(--night);
+    border: 1px solid var(--rim);
+    border-radius: 12px;
+    display: grid;
+    grid-template-columns: 220px 1fr;
+    overflow: hidden;
+    box-shadow: 0 30px 80px rgba(0, 0, 0, .55);
+  }
+
+  /* Sidebar */
+  nav {
+    border-right: 1px solid var(--rim);
+    padding: 20px 14px;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 0 8px 22px; }
+  .brand .logo { width: 38px; height: 38px; flex: none; }
+  .brand b { font: 600 17px/1 var(--font-display); letter-spacing: -.01em; }
+  nav a {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 10px; border-radius: 8px;
+    color: var(--mist); text-decoration: none; font-weight: 500;
+  }
+  nav a svg { width: 18px; height: 18px; flex: none; }
+  nav a.on { color: var(--ink); background: var(--deck); box-shadow: inset 2px 0 0 var(--cyan); }
+  nav a:focus-visible, button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  .engine-card {
+    margin-top: auto;
+    border: 1px solid var(--rim); border-radius: 10px; padding: 12px;
+    display: grid; gap: 10px;
+  }
+  .engine-row { display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
+  .engine-row span:first-child { color: var(--mist); }
+  .vram { height: 6px; border-radius: 99px; background: var(--deck); overflow: hidden; }
+  .vram i { display: block; height: 100%; width: 22%; background: var(--stroke); background: linear-gradient(90deg, var(--cyan), var(--blue)); }
+  .game {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 13px; font-weight: 500;
+  }
+  .switch { width: 36px; height: 20px; border-radius: 99px; background: var(--deck); border: 1px solid var(--rim); position: relative; }
+  .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--mist); transition: transform .2s; }
+  .switch.on { background: #1E6FFF33; border-color: var(--blue); }
+  .switch.on::after { transform: translateX(16px); background: var(--cyan); }
+
+  /* Main */
+  main { display: grid; grid-template-rows: auto 1fr auto; min-height: 0; }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 18px 28px; border-bottom: 1px solid var(--rim);
+  }
+  .status { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 4px #22C55E22; }
+  .status small { color: var(--mist); font-weight: 400; font-size: 13px; }
+  .primary {
+    background: linear-gradient(180deg, var(--cyan), var(--blue));
+    color: #04101F; border: 0; border-radius: 9px;
+    padding: 9px 16px; font: 600 14px/1 var(--font); cursor: pointer;
+  }
+  .ghost {
+    background: transparent; color: var(--ink); border: 1px solid var(--rim);
+    border-radius: 9px; padding: 8px 14px; font: 500 14px/1 var(--font); cursor: pointer;
+  }
+
+  /* Hero: the hotkey as a physical keycap with the waveform passing through it. */
+  .stage { display: grid; place-items: center; align-content: center; gap: 22px; position: relative; padding: 10px 28px; }
+  .key-wrap { position: relative; width: 100%; display: grid; place-items: center; height: 230px; }
+  .wave { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 7px; }
+  .wave i { width: 5px; border-radius: 3px; background: var(--blue); opacity: .55; height: 6px; transition: height .12s; }
+  .key {
+    position: relative; z-index: 1;
+    width: 190px; height: 200px; border-radius: 26px;
+    background: var(--night);
+    border: 3px solid transparent;
+    background-image: linear-gradient(var(--night), var(--night)), linear-gradient(180deg, var(--cyan), var(--blue));
+    background-origin: border-box; background-clip: padding-box, border-box;
+    display: grid; place-items: center;
+    transition: transform .12s ease, box-shadow .2s;
+    box-shadow: 0 14px 0 -2px #0A1426, 0 14px 0 1px #1E6FFF55;
+  }
+  .key::before {   /* top face */
+    content: ""; position: absolute; inset: 22px 24px 40px; border-radius: 14px;
+    border: 2px solid #1E6FFF66;
+  }
+  .key b { font: 700 54px/1 var(--font-display); letter-spacing: -.02em; position: relative; top: -8px;
+    background: linear-gradient(180deg, var(--cyan), var(--blue)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .listening .key { transform: translateY(10px); box-shadow: 0 4px 0 -2px #0A1426, 0 4px 0 1px #1E6FFF88, 0 0 60px #00E5FF33; }
+  .listening .wave i { opacity: 1; background: linear-gradient(180deg, var(--cyan), var(--blue)); }
+  .off .key { filter: grayscale(1); opacity: .45; }
+  .off .wave i { opacity: .2; }
+  .hint { text-align: center; max-width: 52ch; }
+  .hint h1 { font: 600 24px/1.25 var(--font-display); margin: 0 0 6px; letter-spacing: -.01em; }
+  .hint p { margin: 0; color: var(--mist); }
+  .keys { display: flex; gap: 18px; justify-content: center; color: var(--mist); font-size: 13px; margin-top: 12px; }
+  kbd {
+    font: 600 12px/1 var(--font); color: var(--ink);
+    border: 1px solid var(--rim); border-bottom-width: 2px; border-radius: 6px; padding: 3px 7px; margin-right: 6px;
+    background: var(--deck);
+  }
+
+  /* Last dictation */
+  .last {
+    margin: 0 28px 24px; border: 1px solid var(--rim); border-radius: 12px;
+    padding: 14px 16px; display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; align-items: start;
+  }
+  .last .meta { color: var(--mist); font-size: 12.5px; grid-column: 1; }
+  .last p { margin: 0; grid-column: 1; max-width: 75ch; }
+  .last .actions { grid-column: 2; grid-row: 1 / span 2; display: flex; gap: 8px; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+</head>
+<body>
+  <div class="switcher" role="group" aria-label="Preview state">
+    Preview state:
+    <button data-s="off">Model not loaded</button>
+    <button data-s="ready" aria-pressed="true">Ready</button>
+    <button data-s="listening">Listening</button>
+  </div>
+
+  <div class="win" id="win">
+    <nav>
+      <div class="brand"><svg class="logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+<defs>
+<linearGradient id="k" x1="0" y1="230.9" x2="0" y2="793.1" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#00E5FF"/><stop offset="1" stop-color="#1E6FFF"/></linearGradient>
+<mask id="m"><rect width="1024" height="1024" fill="white"/>
+<rect x="231.4" y="459.3" width="45.1" height="71.7" fill="black"/>
+<rect x="747.5" y="459.3" width="45.1" height="71.7" fill="black"/>
+<rect x="314.0" y="459.3" width="45.1" height="71.7" fill="black"/>
+<rect x="664.9" y="459.3" width="45.1" height="71.7" fill="black"/>
+</mask>
+</defs>
+<g mask="url(#m)" stroke="url(#k)" stroke-width="22.5" stroke-linecap="round" stroke-linejoin="round">
+<rect x="254.0" y="230.9" width="516.1" height="562.2" rx="46.1"/>
+<polyline points="336.5,320.9 336.5,691.9 687.5,691.9 687.5,320.9"/>
+<polyline points="281.6,258.6 336.5,320.9"/>
+<polyline points="742.4,258.6 687.5,320.9"/>
+<polyline points="281.6,765.4 336.5,691.9"/>
+<polyline points="742.4,765.4 687.5,691.9"/>
+</g>
+<rect x="42.5" y="481.2" width="17.4" height="27.9" rx="8.7" fill="#1E6FFF"/>
+<rect x="75.4" y="481.2" width="17.4" height="27.9" rx="8.7" fill="#1E6FFF"/>
+<rect x="108.3" y="470.2" width="17.4" height="49.9" rx="8.7" fill="#1C76FF"/>
+<rect x="141.2" y="456.7" width="17.4" height="76.8" rx="8.7" fill="#1A7FFF"/>
+<rect x="174.2" y="426.0" width="17.4" height="138.2" rx="8.7" fill="#1888FF"/>
+<rect x="207.1" y="464.4" width="17.4" height="61.4" rx="8.7" fill="#1592FF"/>
+<rect x="240.0" y="479.8" width="17.4" height="30.7" rx="8.7" fill="#139BFF"/>
+<rect x="272.9" y="475.9" width="17.4" height="38.4" rx="8.7" fill="#10A4FF"/>
+<rect x="305.8" y="456.7" width="17.4" height="76.8" rx="8.7" fill="#0EADFF"/>
+<rect x="338.7" y="474.0" width="17.4" height="42.2" rx="8.7" fill="#0CB7FF"/>
+<rect x="371.6" y="451.0" width="17.4" height="88.3" rx="8.7" fill="#09C0FF"/>
+<rect x="404.6" y="422.2" width="17.4" height="145.9" rx="8.7" fill="#07C9FF"/>
+<rect x="437.5" y="447.1" width="17.4" height="96.0" rx="8.7" fill="#05D2FF"/>
+<rect x="470.4" y="408.7" width="17.4" height="172.8" rx="8.7" fill="#02DCFF"/>
+<rect x="503.3" y="356.9" width="17.4" height="276.5" rx="8.7" fill="#00E5FF"/>
+<rect x="536.2" y="393.4" width="17.4" height="203.5" rx="8.7" fill="#02DCFF"/>
+<rect x="569.1" y="445.2" width="17.4" height="99.8" rx="8.7" fill="#05D2FF"/>
+<rect x="602.0" y="431.8" width="17.4" height="126.7" rx="8.7" fill="#07C9FF"/>
+<rect x="635.0" y="451.0" width="17.4" height="88.3" rx="8.7" fill="#09C0FF"/>
+<rect x="667.9" y="474.0" width="17.4" height="42.2" rx="8.7" fill="#0CB7FF"/>
+<rect x="700.8" y="456.7" width="17.4" height="76.8" rx="8.7" fill="#0EADFF"/>
+<rect x="733.7" y="475.9" width="17.4" height="38.4" rx="8.7" fill="#11A4FF"/>
+<rect x="766.6" y="479.8" width="17.4" height="30.7" rx="8.7" fill="#139BFF"/>
+<rect x="799.5" y="451.0" width="17.4" height="88.3" rx="8.7" fill="#1592FF"/>
+<rect x="832.4" y="422.2" width="17.4" height="145.9" rx="8.7" fill="#1888FF"/>
+<rect x="865.4" y="445.2" width="17.4" height="99.8" rx="8.7" fill="#1A7FFF"/>
+<rect x="898.3" y="470.2" width="17.4" height="49.9" rx="8.7" fill="#1C76FF"/>
+<rect x="931.2" y="481.2" width="17.4" height="27.9" rx="8.7" fill="#1E6FFF"/>
+<rect x="964.1" y="481.2" width="17.4" height="27.9" rx="8.7" fill="#1E6FFF"/>
+</svg><b>WhispeRRust</b></div>
+      <a href="#" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="5" y="4" width="14" height="16" rx="3"/><path d="M9 10v4M12 8v8M15 10v4"/></svg>Dictate</a>
+      <a href="#"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 12a8 8 0 1 0 2.3-5.7M4 4v3h3M12 8v4l3 2"/></svg>History</a>
+      <a href="#"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Settings</a>
+
+      <div class="engine-card">
+        <div class="engine-row"><span>Model</span><span id="model">small · GPU</span></div>
+        <div class="engine-row"><span>VRAM in use</span><span id="vramtxt">1.8 of 8 GB</span></div>
+        <div class="vram"><i id="vrambar"></i></div>
+        <div class="game"><span>Game Mode</span><span class="switch" id="game" role="switch" aria-checked="false" title="Unload the model and free the GPU"></span></div>
+      </div>
+    </nav>
+
+    <main>
+      <header>
+        <div class="status"><span class="dot" id="dot"></span><span id="stxt">Ready to dictate</span> <small id="ssub">Text is pasted where your cursor is</small></div>
+        <button class="primary" id="cta" hidden>Load model</button>
+      </header>
+
+      <section class="stage" id="stage">
+        <div class="key-wrap">
+          <div class="wave" id="wave"></div>
+          <div class="key"><b>F7</b></div>
+        </div>
+        <div class="hint">
+          <h1 id="h1">Hold F7 and speak</h1>
+          <p id="sub">Release the key and your words appear in the app you are using.</p>
+          <div class="keys"><span><kbd>F10</kbd>Start or stop hands-free</span><span><kbd>Esc</kbd>Cancel</span></div>
+        </div>
+      </section>
+
+      <section class="last" aria-label="Last dictation">
+        <div class="meta">Last dictation, 2 minutes ago · 14 words</div>
+        <p>Revisemos el PR de backend logs antes del deploy, y después testeamos el nuevo endpoint.</p>
+        <div class="actions"><button class="ghost">Copy</button><button class="ghost">Open history</button></div>
+      </section>
+    </main>
+  </div>
+
+<script>
+  const bars = [.1,.2,.3,.5,.9,.4,.25,.3,.55,.3,.6,1,.65,1.2,1.9,1.4,.7,.9,.6,.3,.55,.3,.25,.6,1,.7,.35,.2,.1];
+  const wave = document.getElementById('wave');
+  bars.forEach(() => wave.appendChild(document.createElement('i')));
+  let timer;
+  function animate(on) {
+    clearInterval(timer);
+    const items = [...wave.children];
+    if (!on) { items.forEach((el, i) => el.style.height = (6 + bars[i] * 22) + 'px'); return; }
+    timer = setInterval(() => items.forEach((el, i) => {
+      el.style.height = (8 + bars[i] * (40 + Math.random() * 70)) + 'px';
+    }), 120);
+  }
+  const states = {
+    off: { cls: 'off', dot: 'var(--mist)', s: 'Model not loaded', sub: 'Game Mode is on: the GPU is free', h1: 'Load the model to start dictating', p: 'Loading takes about one second. F7 works as soon as it is ready.', cta: true, game: true, model: 'small · not loaded', vram: '0 of 8 GB', w: '0%' },
+    ready: { cls: '', dot: 'var(--ok)', s: 'Ready to dictate', sub: 'Text is pasted where your cursor is', h1: 'Hold F7 and speak', p: 'Release the key and your words appear in the app you are using.', cta: false, game: false, model: 'small · GPU', vram: '1.8 of 8 GB', w: '22%' },
+    listening: { cls: 'listening', dot: 'var(--cyan)', s: 'Listening', sub: '0:04', h1: 'Listening…', p: 'Release F7 to paste the text. Press Esc to discard it.', cta: false, game: false, model: 'small · GPU', vram: '1.8 of 8 GB', w: '22%' },
+  };
+  function set(name) {
+    const st = states[name];
+    document.getElementById('stage').className = 'stage ' + st.cls;
+    document.getElementById('dot').style.background = st.dot;
+    document.getElementById('stxt').textContent = st.s;
+    document.getElementById('ssub').textContent = st.sub;
+    document.getElementById('h1').textContent = st.h1;
+    document.getElementById('sub').textContent = st.p;
+    document.getElementById('cta').hidden = !st.cta;
+    document.getElementById('game').classList.toggle('on', st.game);
+    document.getElementById('model').textContent = st.model;
+    document.getElementById('vramtxt').textContent = st.vram;
+    document.getElementById('vrambar').style.width = st.w;
+    document.querySelectorAll('.switcher button').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === name));
+    animate(name === 'listening');
+  }
+  document.querySelectorAll('.switcher button').forEach(b => b.onclick = () => set(b.dataset.s));
+  set('ready');
+</script>
+</body>
+</html>
