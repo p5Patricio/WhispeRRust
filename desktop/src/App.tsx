@@ -8,13 +8,18 @@ import {
 } from "./components/HoldToTalkButton";
 import { formatHotkey, HotkeyHint } from "./components/HotkeyHint";
 import { SettingsView } from "./components/SettingsView";
-import { type AppView, Sidebar } from "./components/Sidebar";
+import {
+  type AppView,
+  isSettingsView,
+  Sidebar,
+} from "./components/Sidebar";
 import { TranscriptCard } from "./components/TranscriptCard";
 import { useAppConfig } from "./hooks/useAppConfig";
 import { useEngine } from "./hooks/useEngine";
 import { useGpuMemory } from "./hooks/useGpuMemory";
 import { useHistory } from "./hooks/useHistory";
 import { useRecording } from "./hooks/useRecording";
+import { useSettings } from "./hooks/useSettings";
 import type { TranscriptEntry } from "./types/engine";
 import {
   formatElapsed,
@@ -34,6 +39,9 @@ interface DictatePresentation {
 
 export function App() {
   const [activeView, setActiveView] = useState<AppView>("dictate");
+  const [pendingNavigation, setPendingNavigation] = useState<
+    "dictate" | "history" | null
+  >(null);
 
   const {
     status,
@@ -76,6 +84,14 @@ export function App() {
 
   const { hotkeys, configuredModel } = useAppConfig();
   const gpuMemory = useGpuMemory(activeView === "dictate", status);
+  const settingsOpen = isSettingsView(activeView);
+  const settings = useSettings(settingsOpen);
+
+  useEffect(() => {
+    if (!settings.isDirty) {
+      setPendingNavigation(null);
+    }
+  }, [settings.isDirty]);
 
   useEffect(() => {
     let cancelled = false;
@@ -85,7 +101,8 @@ export function App() {
       try {
         const fn = await listen("open-settings", () => {
           if (!cancelled) {
-            setActiveView("settings");
+            setPendingNavigation(null);
+            setActiveView("model");
           }
         });
         if (cancelled) {
@@ -242,11 +259,46 @@ export function App() {
       ? friendlyErrorMessage(recordingError)
       : null;
 
+  const handleSelectView = (nextView: AppView) => {
+    if (nextView === activeView) {
+      setPendingNavigation(null);
+      return;
+    }
+    if (
+      isSettingsView(activeView) &&
+      !isSettingsView(nextView) &&
+      settings.isDirty
+    ) {
+      setPendingNavigation(nextView);
+      return;
+    }
+    setPendingNavigation(null);
+    setActiveView(nextView);
+  };
+
+  const handleDiscardAndNavigate = () => {
+    const target = pendingNavigation;
+    settings.resetDraft();
+    setPendingNavigation(null);
+    if (target) {
+      setActiveView(target);
+    }
+  };
+
+  const handleSaveAndNavigate = async () => {
+    const target = pendingNavigation;
+    const saved = await settings.save();
+    setPendingNavigation(null);
+    if (saved && target) {
+      setActiveView(target);
+    }
+  };
+
   return (
     <div className="grid h-screen w-screen grid-cols-[220px_1fr] overflow-hidden bg-night text-ink select-none">
       <Sidebar
         activeView={activeView}
-        onSelectView={setActiveView}
+        onSelectView={handleSelectView}
         status={status}
         model={model}
         configuredModel={configuredModel}
@@ -329,7 +381,7 @@ export function App() {
                   <div className="flex shrink-0 items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setActiveView("settings")}
+                      onClick={() => handleSelectView("model")}
                       className="cursor-pointer rounded-md border border-rim bg-deck px-2.5 py-1 text-xs font-medium text-ink hover:bg-rim/50"
                     >
                       Open settings
@@ -348,7 +400,7 @@ export function App() {
 
             <TranscriptCard
               transcript={displayedTranscript}
-              onOpenHistory={() => setActiveView("history")}
+              onOpenHistory={() => handleSelectView("history")}
             />
           </div>
         ) : activeView === "history" ? (
@@ -359,9 +411,15 @@ export function App() {
             error={historyError}
             onClear={() => void clearHistory()}
           />
-        ) : (
-          <SettingsView />
-        )}
+        ) : isSettingsView(activeView) ? (
+          <SettingsView
+            section={activeView}
+            settings={settings}
+            pendingNavigation={pendingNavigation}
+            onSaveAndNavigate={handleSaveAndNavigate}
+            onDiscardAndNavigate={handleDiscardAndNavigate}
+          />
+        ) : null}
       </main>
     </div>
   );

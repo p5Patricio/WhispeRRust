@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AudioDeviceOption,
@@ -47,6 +47,37 @@ export function resolveToggleValue(
   return inputText.trim();
 }
 
+export function hasSettingsChanges(
+  savedConfig: WhispeRRustConfig | null,
+  draft: WhispeRRustConfig | null,
+  toggleText: string,
+  savedAutostart: boolean,
+  autostart: boolean,
+): boolean {
+  if (!savedConfig || !draft) {
+    return false;
+  }
+
+  return (
+    autostart !== savedAutostart ||
+    draft.model.name !== savedConfig.model.name ||
+    draft.model.device.toLowerCase() !== savedConfig.model.device.toLowerCase() ||
+    draft.transcription.language !== savedConfig.transcription.language ||
+    draft.transcription.prompt !== savedConfig.transcription.prompt ||
+    draft.audio.device !== savedConfig.audio.device ||
+    draft.audio.notification_sounds !== savedConfig.audio.notification_sounds ||
+    draft.hotkeys.ptt !== savedConfig.hotkeys.ptt ||
+    toggleText !== formatToggleInput(savedConfig.hotkeys.toggle) ||
+    draft.hotkeys.cancel !== savedConfig.hotkeys.cancel ||
+    draft.hotkeys.load_model_key !== savedConfig.hotkeys.load_model_key ||
+    draft.overlay.enabled !== savedConfig.overlay.enabled ||
+    draft.overlay.position !== savedConfig.overlay.position ||
+    Math.round(draft.overlay.opacity * 100) !==
+      Math.round(savedConfig.overlay.opacity * 100) ||
+    draft.overlay.font_size !== savedConfig.overlay.font_size
+  );
+}
+
 export interface UseSettingsResult {
   draft: WhispeRRustConfig | null;
   toggleText: string;
@@ -61,6 +92,7 @@ export interface UseSettingsResult {
   saveError: string | null;
   saveOutcome: SaveConfigOutcome | null;
   didSave: boolean;
+  isDirty: boolean;
   updateDraft: (updater: (prev: WhispeRRustConfig) => WhispeRRustConfig) => void;
   setToggleText: (next: string) => void;
   setAutostart: (next: boolean) => void;
@@ -273,6 +305,18 @@ export function useSettings(isOpen: boolean): UseSettingsResult {
     }
   }, []);
 
+  const isDirty = useMemo(
+    () =>
+      hasSettingsChanges(
+        savedConfig,
+        draft,
+        toggleText,
+        savedAutostart,
+        autostart,
+      ),
+    [savedConfig, draft, toggleText, savedAutostart, autostart],
+  );
+
   return {
     draft,
     toggleText,
@@ -287,6 +331,7 @@ export function useSettings(isOpen: boolean): UseSettingsResult {
     saveError,
     saveOutcome,
     didSave,
+    isDirty,
     updateDraft,
     setToggleText,
     setAutostart,
