@@ -33,8 +33,8 @@ Branch: one feature branch per unit off local `main`, fast-forwarded into local 
 | T2 | S3, S4 | Antigravity agent 11 (sounds + history) | done, verified live | 4e92fa5 |
 | T3 | S5 | Antigravity agent 12 (model management) | done, verified live (download path by probe) | 287b1ac |
 | T4 | S6 | Antigravity agent 10 (tray) | done, verified live | 666a535 |
-| T5 | S7 | Antigravity agent 13 (overlay window) | done, live test pending | see L9 |
-| T6 | S8 | Antigravity (settings + onboarding + autostart) | pending | — |
+| T5 | S7 | Antigravity agent 13 (overlay window) | done, verified live | 13b745f |
+| T6 | S8 | Antigravity (T6a settings + autostart, T6b onboarding) | T6a in progress | — |
 | T7 | S9 | Antigravity (updater) | blocked on D2 | — |
 
 Order: T1 first, because every other unit reads config. Then T2-T5, then T6, because the settings view edits every key. T7 runs last.
@@ -50,3 +50,4 @@ Order: T1 first, because every other unit reads config. Then T2-T5, then T6, bec
 - **L7 (2026-12-16, T3 evidence):** Agent 12 added `models.rs` (VRAM auto choice via nvidia-smi, `ureq` rustls download through `.part`, 3 attempts, content-length check, throttled `model-download` events, `downloading` engine status in UI and tray, single download under concurrent loads) and removed the hard-coded large-v3-turbo/small preference. Parent re-ran tests: 113 + 12 + 9 + 5 + 11 passed. Live probe: the real `UreqDownloader` downloaded `ggml-tiny.bin` from HuggingFace through the 302 redirect, 77,691,713 bytes = content-length, and `NvidiaSmiVramDetector` read 7.996 GB on the RTX 4060 (auto → small, which the user already has).
 - **L8 (2026-12-16, user verification, verbatim):** "Parece que todo funciona correctamente" (installer with tray, sounds, history and models). The download UI was not exercised live because the user already has the auto-selected model; the real download path was verified by the L7 probe.
 - **L9 (2026-12-16, T5 evidence):** Agent 13 added `overlay.rs` (pure state machine with Python states/colours/timings, corner math with DPI) and an `overlay` window (Vite entry `overlay.html`). Focus: built with `focusable(false)`/`focused(false)`, Win32 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT`, shown with `SetWindowPos(SWP_NOACTIVATE)` + `ShowWindow(SW_SHOWNOACTIVATE)`, never `set_focus`. Capability `default` now also covers the `overlay` window. Parent re-ran tests: 121 + 12 + 9 + 5 + 11 passed. Live check pending: the pill must not take focus from the target app while dictating.
+- **L10 (2026-12-16, user verification, verbatim):** "Parece que está funcionando bastante bien." (overlay pill). T6 split into T6a (settings view + autostart) and T6b (first-run onboarding) to keep each unit reviewable.
