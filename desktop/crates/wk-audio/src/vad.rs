@@ -52,12 +52,12 @@ impl RmsVad {
         }
     }
 
-    /// Evaluates one audio frame and returns the updated VAD state transition.
-    pub fn process_frame(&mut self, frame: &[f32]) -> VadDecision {
+    /// Evaluates one audio frame and returns both the updated VAD decision and the computed RMS.
+    pub fn process_frame_with_rms(&mut self, frame: &[f32]) -> (VadDecision, f32) {
         let rms = compute_rms(frame);
         let is_speech = rms >= self.config.rms_threshold;
 
-        if !self.active {
+        let decision = if !self.active {
             if is_speech {
                 self.active = true;
                 self.silent_frames = 0;
@@ -77,7 +77,14 @@ impl RmsVad {
             } else {
                 VadDecision::SpeechContinue
             }
-        }
+        };
+
+        (decision, rms)
+    }
+
+    /// Evaluates one audio frame and returns the updated VAD state transition.
+    pub fn process_frame(&mut self, frame: &[f32]) -> VadDecision {
+        self.process_frame_with_rms(frame).0
     }
 
     /// Resets the detector back to silence state.

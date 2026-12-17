@@ -90,6 +90,12 @@ pub struct HotkeyErrorEvent {
     pub message: String,
 }
 
+/// Serializable payload emitted via the `audio-level` event during active capture.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct AudioLevelEvent {
+    pub rms: f32,
+}
+
 /// Thread-safe store of non-fatal errors encountered during application setup.
 #[derive(Debug, Default)]
 pub struct StartupErrors {

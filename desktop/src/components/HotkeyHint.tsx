@@ -1,14 +1,4 @@
-import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { HotkeysConfig, WhispeRRustConfig } from "../types/engine";
-
-const DEFAULT_HOTKEYS: HotkeysConfig = {
-  ptt: "f9",
-  toggle: "f10",
-  load_model_key: "",
-  cancel: "esc",
-};
+import type { HotkeysConfig } from "../types/engine";
 
 const TOKEN_LABELS: Record<string, string> = {
   ctrl: "Ctrl",
@@ -110,7 +100,7 @@ const TOKEN_LABELS: Record<string, string> = {
   backspace: "Backspace",
 };
 
-function formatKeyToken(token: string): string {
+export function formatKeyToken(token: string): string {
   const lower = token.trim().toLowerCase();
   if (lower in TOKEN_LABELS) {
     return TOKEN_LABELS[lower];
@@ -121,7 +111,7 @@ function formatKeyToken(token: string): string {
   return token.trim();
 }
 
-function formatHotkey(value: string | string[]): string {
+export function formatHotkey(value: string | string[]): string {
   const tokens = Array.isArray(value) ? value : value.split("+");
   return tokens
     .map(formatKeyToken)
@@ -129,76 +119,32 @@ function formatHotkey(value: string | string[]): string {
     .join("+");
 }
 
-function buildHintParts(hotkeys: HotkeysConfig): string[] {
-  const parts: string[] = [];
-  const ptt = formatHotkey(hotkeys.ptt);
-  if (ptt) {
-    parts.push(`${ptt} hold to talk`);
-  }
-  const toggle = formatHotkey(hotkeys.toggle);
-  if (toggle) {
-    parts.push(`${toggle} toggle`);
-  }
-  if (hotkeys.cancel.trim()) {
-    const cancel = formatHotkey(hotkeys.cancel);
-    if (cancel) {
-      parts.push(`${cancel} cancel`);
-    }
-  }
-  if (hotkeys.load_model_key.trim()) {
-    const loadModel = formatHotkey(hotkeys.load_model_key);
-    if (loadModel) {
-      parts.push(`${loadModel} game mode`);
-    }
-  }
-  return parts;
+interface HotkeyHintProps {
+  hotkeys: HotkeysConfig;
 }
 
-export function HotkeyHint() {
-  const [hotkeys, setHotkeys] = useState<HotkeysConfig>(DEFAULT_HOTKEYS);
+export function HotkeyHint({ hotkeys }: HotkeyHintProps) {
+  const toggleLabel = formatHotkey(hotkeys.toggle);
+  const cancelLabel = hotkeys.cancel.trim() ? formatHotkey(hotkeys.cancel) : "";
 
-  useEffect(() => {
-    let cancelled = false;
-    let unlisten: UnlistenFn | undefined;
-
-    async function load() {
-      try {
-        const cfg = await invoke<WhispeRRustConfig>("get_config");
-        if (!cancelled && cfg?.hotkeys) {
-          setHotkeys(cfg.hotkeys);
-        }
-      } catch {
-        // Ignore outside Tauri runtime and keep default hints.
-      }
-    }
-
-    async function init() {
-      await load();
-      try {
-        const fn = await listen("config-updated", () => {
-          void load();
-        });
-        if (cancelled) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      } catch {
-        // Ignore outside Tauri runtime.
-      }
-    }
-
-    void init();
-
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, []);
+  if (!toggleLabel && !cancelLabel) {
+    return null;
+  }
 
   return (
-    <p className="text-center font-mono text-[11px] text-zinc-500">
-      {buildHintParts(hotkeys).join(" · ")}
-    </p>
+    <div className="mt-3 flex flex-wrap items-center justify-center gap-[18px] text-[13px] text-mist">
+      {toggleLabel ? (
+        <span className="inline-flex items-center">
+          <kbd className="wk-kbd mr-1.5">{toggleLabel}</kbd>
+          Start or stop hands-free
+        </span>
+      ) : null}
+      {cancelLabel ? (
+        <span className="inline-flex items-center">
+          <kbd className="wk-kbd mr-1.5">{cancelLabel}</kbd>
+          Cancel
+        </span>
+      ) : null}
+    </div>
   );
 }

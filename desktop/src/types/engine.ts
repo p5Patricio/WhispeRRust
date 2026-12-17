@@ -59,6 +59,16 @@ export interface TranscriptEntry {
   text: string;
   inferenceMs?: number;
   receivedAt: string;
+  receivedAtMs: number;
+}
+
+export interface AudioLevelEventPayload {
+  rms: number;
+}
+
+export interface GpuMemory {
+  used_gb: number;
+  total_gb: number;
 }
 
 export interface HistoryEntry {

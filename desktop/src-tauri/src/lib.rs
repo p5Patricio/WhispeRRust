@@ -32,8 +32,8 @@ use crate::settings::{
 use crate::sidecar::{EventSink, SidecarConfig, SidecarManager};
 use crate::sounds::SoundController;
 use crate::state::{
-    EngineStatus, HotkeyErrorEvent, ModelDownloadEvent, RecordingEvent, StartupErrors,
-    TranscriptEvent,
+    AudioLevelEvent, EngineStatus, HotkeyErrorEvent, ModelDownloadEvent, RecordingEvent,
+    StartupErrors, TranscriptEvent,
 };
 
 /// Event sink forwarding sidecar lifecycle events and stderr logs to the Tauri runtime.
@@ -124,6 +124,12 @@ impl EventSink for TauriEventSink {
         self.overlay.on_transcription_error(id, &self.gate);
     }
 
+    fn emit_audio_level(&self, event: AudioLevelEvent) {
+        if let Err(err) = self.app.emit("audio-level", event) {
+            eprintln!("[whisperkey] failed to emit audio-level: {err}");
+        }
+    }
+
     fn log_stderr(&self, line: &str) {
         eprintln!("[wk-inference] {line}");
     }
@@ -200,6 +206,15 @@ async fn get_models_overview() -> Result<ModelsOverview, String> {
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// Returns used and total GPU VRAM in GB via `nvidia-smi`, or `None` when unavailable.
+#[tauri::command]
+async fn get_gpu_memory() -> Option<models::GpuMemory> {
+    tauri::async_runtime::spawn_blocking(|| models::NvidiaSmiVramDetector.query_gpu_memory())
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Lists available audio input devices with `"System default"` prepended.
@@ -534,6 +549,10 @@ pub fn run() {
                 manager.transcriber(),
                 Arc::clone(&utterance_gate),
             );
+            let _level_forwarder = recording::spawn_audio_level_forwarder(
+                recorder.audio_levels(),
+                manager.sink(),
+            );
             let hotkey_sm = Arc::new(Mutex::new(HotkeyStateMachine::new()));
             let startup_errors = StartupErrors::new();
 
@@ -604,6 +623,7 @@ pub fn run() {
             validate_hotkey,
             validate_hotkeys,
             get_models_overview,
+            get_gpu_memory,
             list_audio_input_devices,
             get_autostart,
             set_autostart,

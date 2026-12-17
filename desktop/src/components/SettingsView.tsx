@@ -1,24 +1,13 @@
 import { useEffect, useState } from "react";
-import type { HistoryEntry, HotkeyFieldErrors } from "../types/engine";
+import type { HotkeyFieldErrors } from "../types/engine";
 import { type SettingsTab, useSettings } from "../hooks/useSettings";
 import { keyboardEventToHotkeyToken } from "../utils/hotkeyCapture";
-import { HistoryCard } from "./HistoryCard";
-
-interface SettingsViewProps {
-  historyEntries: HistoryEntry[];
-  isHistoryLoading: boolean;
-  isHistoryClearing: boolean;
-  historyError: string | null;
-  onClearHistory: () => void;
-  onBack: () => void;
-}
 
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: "model", label: "Model" },
   { id: "audio", label: "Audio" },
   { id: "hotkeys", label: "Hotkeys" },
   { id: "overlay", label: "Overlay" },
-  { id: "history", label: "History" },
   { id: "system", label: "System" },
 ];
 
@@ -51,10 +40,10 @@ const LANGUAGE_OPTIONS = [
 ];
 
 const OVERLAY_POSITION_OPTIONS = [
-  { value: "bottom-right", label: "Bottom right" },
-  { value: "bottom-left", label: "Bottom left" },
-  { value: "top-right", label: "Top right" },
   { value: "top-left", label: "Top left" },
+  { value: "top-right", label: "Top right" },
+  { value: "bottom-left", label: "Bottom left" },
+  { value: "bottom-right", label: "Bottom right" },
 ];
 
 type HotkeyFieldKey = keyof HotkeyFieldErrors;
@@ -73,29 +62,21 @@ function ToggleSwitch({ checked, label, onChange }: ToggleSwitchProps) {
       aria-checked={checked}
       aria-label={label}
       onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 ${
-        checked
-          ? "border-emerald-400/50 bg-emerald-500"
-          : "border-white/10 bg-zinc-700/80"
+      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+        checked ? "border-blue bg-[#1E6FFF]/20" : "border-rim bg-deck"
       }`}
     >
       <span
-        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-sm transition-transform ${
-          checked ? "translate-x-4.5" : "translate-x-0.5"
+        aria-hidden="true"
+        className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
+          checked ? "translate-x-4 bg-cyan" : "translate-x-0.5 bg-mist"
         }`}
       />
     </button>
   );
 }
 
-export function SettingsView({
-  historyEntries,
-  isHistoryLoading,
-  isHistoryClearing,
-  historyError,
-  onClearHistory,
-  onBack,
-}: SettingsViewProps) {
+export function SettingsView() {
   const [activeTab, setActiveTab] = useState<SettingsTab>("model");
   const [capturingField, setCapturingField] = useState<HotkeyFieldKey | null>(
     null,
@@ -162,10 +143,10 @@ export function SettingsView({
     };
   }, [capturingField, setToggleText, updateDraft]);
 
-  const handleCancel = () => {
+  const handleReset = () => {
     setCapturingField(null);
+    setCaptureWarning(null);
     resetDraft();
-    onBack();
   };
 
   const handleTabChange = (tab: SettingsTab) => {
@@ -206,7 +187,7 @@ export function SettingsView({
         {
           key: "ptt",
           label: "Push-to-Talk",
-          hint: "Hold this key while speaking.",
+          hint: "Hold this key while speaking and release to paste.",
           value: draft.hotkeys.ptt,
           error: hotkeyErrors.ptt,
           onChange: (next) =>
@@ -217,16 +198,16 @@ export function SettingsView({
         },
         {
           key: "toggle",
-          label: "Toggle",
-          hint: "Press once to start, press again to stop.",
+          label: "Hands-free toggle",
+          hint: "Press once to start dictating and press again to stop.",
           value: toggleText,
           error: hotkeyErrors.toggle,
           onChange: (next) => setToggleText(next),
         },
         {
           key: "cancel",
-          label: "Cancel recording",
-          hint: "Discard active recording (leave empty to disable).",
+          label: "Cancel dictation",
+          hint: "Discard the current recording without pasting. Leave empty to disable.",
           value: draft.hotkeys.cancel,
           error: hotkeyErrors.cancel,
           placeholder: "Off",
@@ -238,8 +219,8 @@ export function SettingsView({
         },
         {
           key: "load_model_key",
-          label: "Load / unload model",
-          hint: "Toggle Game Mode (leave empty to disable).",
+          label: "Toggle Game Mode",
+          hint: "Load or unload the speech model globally. Leave empty to disable.",
           value: draft.hotkeys.load_model_key,
           error: hotkeyErrors.load_model_key,
           placeholder: "Off",
@@ -253,587 +234,630 @@ export function SettingsView({
     : [];
 
   return (
-    <main className="flex h-screen flex-col gap-3 bg-[#0b0c0f] p-4 text-zinc-100 select-none">
-      <header className="flex items-center justify-between gap-2 pb-1">
-        <div className="flex items-center gap-2">
-          <span className="h-2.5 w-2.5 rounded-sm bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.6)]" />
-          <h1 className="text-base font-semibold tracking-tight text-zinc-100">
+    <div className="grid h-full min-h-0 grid-rows-[auto_1fr_auto]">
+      <header className="flex items-center justify-between gap-4 border-b border-rim px-7 py-[18px]">
+        <div className="flex items-baseline gap-3">
+          <h1 className="font-display text-[17px] font-semibold tracking-[-0.01em] text-ink">
             Settings
           </h1>
+          <span className="text-[13px] text-mist">
+            Configure model, microphone, hotkeys, and overlay
+          </span>
         </div>
-        <button
-          type="button"
-          onClick={handleCancel}
-          className="cursor-pointer rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/[0.08]"
-        >
-          Back
-        </button>
       </header>
 
-      <nav
-        aria-label="Settings sections"
-        className="grid grid-cols-6 gap-1 rounded-xl border border-white/[0.08] bg-[#13161c] p-1"
-      >
-        {TABS.map((tab) => {
-          const active = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => handleTabChange(tab.id)}
-              className={`cursor-pointer rounded-lg py-1.5 text-[11px] font-medium transition-colors ${
-                active
-                  ? "bg-white/[0.1] text-zinc-100 shadow-xs"
-                  : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
-              }`}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
-      </nav>
+      <div className="grid min-h-0 grid-cols-[172px_1fr] overflow-hidden">
+        <div
+          role="tablist"
+          aria-label="Settings sections"
+          aria-orientation="vertical"
+          className="flex flex-col gap-1 border-r border-rim p-4"
+        >
+          {TABS.map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                id={`settings-tab-${tab.id}`}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-controls={`settings-panel-${tab.id}`}
+                onClick={() => handleTabChange(tab.id)}
+                className={`cursor-pointer rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors ${
+                  active
+                    ? "bg-deck text-ink shadow-[inset_2px_0_0_var(--color-cyan)]"
+                    : "text-mist hover:bg-deck/60 hover:text-ink"
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
 
-      <section className="flex min-h-0 flex-1 flex-col overflow-y-auto pr-0.5">
-        {isLoading ? (
-          <div className="flex flex-1 items-center justify-center rounded-xl border border-white/[0.08] bg-[#13161c] p-4">
-            <p className="text-xs text-zinc-400">Loading settings...</p>
-          </div>
-        ) : loadError ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-center">
-            <p className="text-xs text-rose-200">{loadError}</p>
-            <button
-              type="button"
-              onClick={() => void reload()}
-              className="cursor-pointer rounded-lg border border-white/10 bg-white/[0.06] px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-white/[0.1]"
-            >
-              Retry
-            </button>
-          </div>
-        ) : draft ? (
-          <>
-            {activeTab === "model" ? (
-              <div className="flex flex-col gap-3">
-                <div className="rounded-xl border border-white/[0.08] bg-[#13161c] p-3.5">
-                  <label
-                    htmlFor="settings-model-name"
-                    className="block text-xs font-medium text-zinc-200"
-                  >
-                    Whisper model
-                  </label>
-                  <p className="mt-0.5 text-[11px] text-zinc-400">
-                    Larger models improve Spanglish accuracy; smaller models
-                    load faster.
-                  </p>
-                  <select
-                    id="settings-model-name"
-                    value={draft.model.name}
-                    onChange={(e) =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        model: { ...prev.model, name: e.target.value },
-                      }))
-                    }
-                    className="mt-2 w-full rounded-lg border border-white/[0.1] bg-[#0b0c0f] px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-500/60"
-                  >
-                    {(modelsOverview?.models ?? []).map((item) => {
-                      const baseLabel = MODEL_LABELS[item.name] ?? item.name;
-                      const statusLabel = item.downloaded
-                        ? "downloaded"
-                        : "will download";
-                      const detail =
-                        item.name === "auto" && modelsOverview
-                          ? `${modelsOverview.auto_resolved_model} — ${statusLabel}`
-                          : statusLabel;
-                      return (
-                        <option key={item.name} value={item.name}>
-                          {baseLabel} ({detail})
-                        </option>
-                      );
-                    })}
-                  </select>
-
-                  <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2">
-                    <span
-                      className={`h-2 w-2 shrink-0 rounded-full ${
-                        isSelectedModelDownloaded
-                          ? "bg-emerald-400"
-                          : "bg-amber-400"
-                      }`}
-                    />
-                    <div className="min-w-0 text-[11px]">
-                      <span className="font-medium text-zinc-200">
-                        {draft.model.name === "auto"
-                          ? `Auto (${resolvedModelName})`
-                          : resolvedModelName}
-                      </span>
-                      <span className="text-zinc-400">
-                        {" · "}
-                        {isSelectedModelDownloaded
-                          ? "Downloaded and ready"
-                          : "Will download on next model load"}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="rounded-xl border border-white/[0.08] bg-[#13161c] p-3.5">
-                  <label
-                    htmlFor="settings-model-device"
-                    className="block text-xs font-medium text-zinc-200"
-                  >
-                    Compute device
-                  </label>
-                  <select
-                    id="settings-model-device"
-                    value={draft.model.device.toLowerCase()}
-                    onChange={(e) =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        model: { ...prev.model, device: e.target.value },
-                      }))
-                    }
-                    className="mt-2 w-full rounded-lg border border-white/[0.1] bg-[#0b0c0f] px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-500/60"
-                  >
-                    {DEVICE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="rounded-xl border border-white/[0.08] bg-[#13161c] p-3.5">
-                  <label
-                    htmlFor="settings-transcription-language"
-                    className="block text-xs font-medium text-zinc-200"
-                  >
-                    Transcription language
-                  </label>
-                  <p className="mt-0.5 text-[11px] text-zinc-400">
-                    Auto-detect works best for bilingual Spanish/English
-                    dictation.
-                  </p>
-                  <select
-                    id="settings-transcription-language"
-                    value={draft.transcription.language}
-                    onChange={(e) =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        transcription: {
-                          ...prev.transcription,
-                          language: e.target.value,
-                        },
-                      }))
-                    }
-                    className="mt-2 w-full rounded-lg border border-white/[0.1] bg-[#0b0c0f] px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-500/60"
-                  >
-                    {LANGUAGE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                    {hasCustomLanguage ? (
-                      <option value={draft.transcription.language}>
-                        {draft.transcription.language}
-                      </option>
-                    ) : null}
-                  </select>
-
-                  <label
-                    htmlFor="settings-transcription-prompt"
-                    className="mt-3 block text-xs font-medium text-zinc-200"
-                  >
-                    Initial prompt
-                  </label>
-                  <textarea
-                    id="settings-transcription-prompt"
-                    rows={3}
-                    value={draft.transcription.prompt}
-                    onChange={(e) =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        transcription: {
-                          ...prev.transcription,
-                          prompt: e.target.value,
-                        },
-                      }))
-                    }
-                    className="mt-1.5 w-full resize-none rounded-lg border border-white/[0.1] bg-[#0b0c0f] px-2.5 py-2 text-xs leading-relaxed text-zinc-100 outline-none select-text focus:border-emerald-500/60"
-                  />
-                </div>
-              </div>
-            ) : null}
-
-            {activeTab === "audio" ? (
-              <div className="flex flex-col gap-3">
-                <div className="rounded-xl border border-white/[0.08] bg-[#13161c] p-3.5">
-                  <label
-                    htmlFor="settings-audio-device"
-                    className="block text-xs font-medium text-zinc-200"
-                  >
-                    Input microphone
-                  </label>
-                  <p className="mt-0.5 text-[11px] text-zinc-400">
-                    Choose the microphone used for dictation capture.
-                  </p>
-                  <select
-                    id="settings-audio-device"
-                    value={draft.audio.device}
-                    onChange={(e) =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        audio: { ...prev.audio, device: e.target.value },
-                      }))
-                    }
-                    className="mt-2 w-full rounded-lg border border-white/[0.1] bg-[#0b0c0f] px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-500/60"
-                  >
-                    {audioDevices.map((dev) => (
-                      <option key={dev.value || "__default"} value={dev.value}>
-                        {dev.label}
-                      </option>
-                    ))}
-                    {hasSavedAudioDevice ? (
-                      <option value={draft.audio.device}>
-                        {draft.audio.device} (not connected)
-                      </option>
-                    ) : null}
-                  </select>
-                </div>
-
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#13161c] px-3.5 py-3">
-                  <div className="min-w-0">
-                    <span className="text-xs font-medium text-zinc-200">
-                      Notification sounds
-                    </span>
-                    <p className="mt-0.5 text-[11px] text-zinc-400">
-                      Play tones on start, stop, ready, and errors.
-                    </p>
-                  </div>
-                  <ToggleSwitch
-                    checked={draft.audio.notification_sounds}
-                    label="Notification sounds"
-                    onChange={(next) =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        audio: { ...prev.audio, notification_sounds: next },
-                      }))
-                    }
-                  />
-                </div>
-              </div>
-            ) : null}
-
-            {activeTab === "hotkeys" ? (
-              <div className="flex flex-col gap-2.5">
-                {captureWarning ? (
-                  <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
-                    {captureWarning}
-                  </p>
-                ) : null}
-
-                {hotkeyRows.map((row) => {
-                  const isCapturing = capturingField === row.key;
-                  return (
-                    <div
-                      key={row.key}
-                      className="rounded-xl border border-white/[0.08] bg-[#13161c] px-3.5 py-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <label
-                            htmlFor={`hotkey-${row.key}`}
-                            className="block text-xs font-medium text-zinc-200"
-                          >
-                            {row.label}
-                          </label>
-                          <p className="text-[11px] text-zinc-400">
-                            {row.hint}
-                          </p>
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <input
-                            id={`hotkey-${row.key}`}
-                            type="text"
-                            value={isCapturing ? "Press a key…" : row.value}
-                            readOnly={isCapturing}
-                            placeholder={row.placeholder}
-                            onChange={(e) => row.onChange(e.target.value)}
-                            className={`w-28 rounded-lg border bg-[#0b0c0f] px-2 py-1 text-center font-mono text-xs outline-none select-text ${
-                              isCapturing
-                                ? "border-sky-400 text-sky-300"
-                                : row.error
-                                  ? "border-rose-500/70 text-rose-200"
-                                  : "border-white/[0.1] text-zinc-100 focus:border-emerald-500/60"
-                            }`}
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCaptureWarning(null);
-                              setCapturingField(isCapturing ? null : row.key);
-                            }}
-                            className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                              isCapturing
-                                ? "border-sky-400/50 bg-sky-500/15 text-sky-200"
-                                : "border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08]"
-                            }`}
-                          >
-                            {isCapturing ? "Cancel" : "Capture"}
-                          </button>
-                        </div>
-                      </div>
-
-                      {row.error ? (
-                        <p
-                          role="alert"
-                          className="mt-1.5 text-[11px] text-rose-300"
-                        >
-                          {row.error}
-                        </p>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
-
-            {activeTab === "overlay" ? (
-              <div className="flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#13161c] px-3.5 py-3">
-                  <div className="min-w-0">
-                    <span className="text-xs font-medium text-zinc-200">
-                      Show status overlay
-                    </span>
-                    <p className="mt-0.5 text-[11px] text-zinc-400">
-                      Floating pill showing recording and transcription state.
-                    </p>
-                  </div>
-                  <ToggleSwitch
-                    checked={draft.overlay.enabled}
-                    label="Show status overlay"
-                    onChange={(next) =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        overlay: { ...prev.overlay, enabled: next },
-                      }))
-                    }
-                  />
-                </div>
-
-                <div className="rounded-xl border border-white/[0.08] bg-[#13161c] p-3.5">
-                  <label
-                    htmlFor="settings-overlay-position"
-                    className="block text-xs font-medium text-zinc-200"
-                  >
-                    Corner position
-                  </label>
-                  <select
-                    id="settings-overlay-position"
-                    value={draft.overlay.position}
-                    onChange={(e) =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        overlay: { ...prev.overlay, position: e.target.value },
-                      }))
-                    }
-                    className="mt-2 w-full rounded-lg border border-white/[0.1] bg-[#0b0c0f] px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-emerald-500/60"
-                  >
-                    {OVERLAY_POSITION_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-
-                  <div className="mt-3 flex items-center justify-between">
-                    <label
-                      htmlFor="settings-overlay-opacity"
-                      className="text-xs font-medium text-zinc-200"
-                    >
-                      Opacity
-                    </label>
-                    <span className="font-mono text-xs text-zinc-300">
-                      {draft.overlay.opacity.toFixed(2)}
-                    </span>
-                  </div>
-                  <input
-                    id="settings-overlay-opacity"
-                    type="range"
-                    min={0.1}
-                    max={1.0}
-                    step={0.05}
-                    value={draft.overlay.opacity}
-                    onChange={(e) =>
-                      updateDraft((prev) => ({
-                        ...prev,
-                        overlay: {
-                          ...prev.overlay,
-                          opacity: Number(e.target.value),
-                        },
-                      }))
-                    }
-                    className="mt-1.5 w-full accent-emerald-400"
-                  />
-
-                  <div className="mt-3 flex items-center justify-between gap-3">
+        <section
+          id={`settings-panel-${activeTab}`}
+          role="tabpanel"
+          aria-labelledby={`settings-tab-${activeTab}`}
+          className="min-h-0 overflow-y-auto px-7 py-6"
+        >
+          {isLoading ? (
+            <div className="flex h-full items-center justify-center rounded-xl border border-rim bg-deck/45 p-6">
+              <p className="text-sm text-mist">Loading settings…</p>
+            </div>
+          ) : loadError ? (
+            <div className="flex h-full flex-col items-center justify-center gap-3 rounded-xl border border-bad/40 bg-bad/10 p-6 text-center">
+              <p className="text-sm text-ink">{loadError}</p>
+              <button
+                type="button"
+                onClick={() => void reload()}
+                className="wk-btn-ghost"
+              >
+                Retry
+              </button>
+            </div>
+          ) : draft ? (
+            <div className="flex max-w-[560px] flex-col gap-4 pb-2">
+              {activeTab === "model" ? (
+                <>
+                  <div className="space-y-4 rounded-xl border border-rim bg-deck/45 p-5">
                     <div>
                       <label
-                        htmlFor="settings-overlay-font-size"
-                        className="block text-xs font-medium text-zinc-200"
+                        htmlFor="settings-model-name"
+                        className="block text-sm font-medium text-ink"
                       >
-                        Font size
+                        Whisper model
                       </label>
-                      <p className="text-[11px] text-zinc-400">In points.</p>
+                      <select
+                        id="settings-model-name"
+                        value={draft.model.name}
+                        onChange={(e) =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            model: { ...prev.model, name: e.target.value },
+                          }))
+                        }
+                        className="mt-2 w-full rounded-[9px] border border-rim bg-night px-3 py-2 text-sm text-ink"
+                      >
+                        {(modelsOverview?.models ?? []).map((item) => {
+                          const baseLabel = MODEL_LABELS[item.name] ?? item.name;
+                          const statusLabel = item.downloaded
+                            ? "downloaded"
+                            : "will download";
+                          const detail =
+                            item.name === "auto" && modelsOverview
+                              ? `${modelsOverview.auto_resolved_model} · ${statusLabel}`
+                              : statusLabel;
+                          return (
+                            <option key={item.name} value={item.name}>
+                              {baseLabel} ({detail})
+                            </option>
+                          );
+                        })}
+                      </select>
+                      <p className="mt-1.5 text-[13px] text-mist">
+                        Larger models improve bilingual accuracy; smaller models load faster.
+                      </p>
+
+                      <div className="mt-3 flex items-center gap-2.5 rounded-lg border border-rim bg-night/70 px-3 py-2 text-[13px]">
+                        <span
+                          aria-hidden="true"
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            isSelectedModelDownloaded ? "bg-ok" : "bg-warn"
+                          }`}
+                        />
+                        <span className="font-medium text-ink">
+                          {draft.model.name === "auto"
+                            ? `Auto (${resolvedModelName})`
+                            : resolvedModelName}
+                        </span>
+                        <span className="text-mist">
+                          {isSelectedModelDownloaded
+                            ? "· Downloaded and ready"
+                            : "· Downloads on next model load"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="border-t border-rim/70 pt-4">
+                      <label
+                        htmlFor="settings-model-device"
+                        className="block text-sm font-medium text-ink"
+                      >
+                        Compute device
+                      </label>
+                      <select
+                        id="settings-model-device"
+                        value={draft.model.device.toLowerCase()}
+                        onChange={(e) =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            model: { ...prev.model, device: e.target.value },
+                          }))
+                        }
+                        className="mt-2 w-full rounded-[9px] border border-rim bg-night px-3 py-2 text-sm text-ink"
+                      >
+                        {DEVICE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="mt-1.5 text-[13px] text-mist">
+                        Auto uses your NVIDIA GPU when available and falls back to CPU.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="space-y-4 rounded-xl border border-rim bg-deck/45 p-5">
+                    <div>
+                      <label
+                        htmlFor="settings-transcription-language"
+                        className="block text-sm font-medium text-ink"
+                      >
+                        Transcription language
+                      </label>
+                      <select
+                        id="settings-transcription-language"
+                        value={draft.transcription.language}
+                        onChange={(e) =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            transcription: {
+                              ...prev.transcription,
+                              language: e.target.value,
+                            },
+                          }))
+                        }
+                        className="mt-2 w-full rounded-[9px] border border-rim bg-night px-3 py-2 text-sm text-ink"
+                      >
+                        {LANGUAGE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                        {hasCustomLanguage ? (
+                          <option value={draft.transcription.language}>
+                            {draft.transcription.language}
+                          </option>
+                        ) : null}
+                      </select>
+                      <p className="mt-1.5 text-[13px] text-mist">
+                        Auto-detect works best when mixing Spanish and English.
+                      </p>
+                    </div>
+
+                    <div className="border-t border-rim/70 pt-4">
+                      <label
+                        htmlFor="settings-transcription-prompt"
+                        className="block text-sm font-medium text-ink"
+                      >
+                        Initial prompt
+                      </label>
+                      <textarea
+                        id="settings-transcription-prompt"
+                        rows={3}
+                        value={draft.transcription.prompt}
+                        onChange={(e) =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            transcription: {
+                              ...prev.transcription,
+                              prompt: e.target.value,
+                            },
+                          }))
+                        }
+                        className="mt-2 w-full resize-none rounded-[9px] border border-rim bg-night px-3 py-2 text-sm leading-relaxed text-ink select-text"
+                      />
+                      <p className="mt-1.5 text-[13px] text-mist">
+                        Optional words, names, or technical terms to bias recognition.
+                      </p>
+                    </div>
+                  </div>
+                </>
+              ) : null}
+
+              {activeTab === "audio" ? (
+                <div className="space-y-4 rounded-xl border border-rim bg-deck/45 p-5">
+                  <div>
+                    <label
+                      htmlFor="settings-audio-device"
+                      className="block text-sm font-medium text-ink"
+                    >
+                      Input microphone
+                    </label>
+                    <select
+                      id="settings-audio-device"
+                      value={draft.audio.device}
+                      onChange={(e) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          audio: { ...prev.audio, device: e.target.value },
+                        }))
+                      }
+                      className="mt-2 w-full rounded-[9px] border border-rim bg-night px-3 py-2 text-sm text-ink"
+                    >
+                      {audioDevices.map((dev) => (
+                        <option key={dev.value || "__default"} value={dev.value}>
+                          {dev.label}
+                        </option>
+                      ))}
+                      {hasSavedAudioDevice ? (
+                        <option value={draft.audio.device}>
+                          {draft.audio.device} (not connected)
+                        </option>
+                      ) : null}
+                    </select>
+                    <p className="mt-1.5 text-[13px] text-mist">
+                      Choose which microphone WhispeRRust listens to while dictating.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 border-t border-rim/70 pt-4">
+                    <div className="min-w-0">
+                      <span className="block text-sm font-medium text-ink">
+                        Notification sounds
+                      </span>
+                      <p className="mt-0.5 text-[13px] text-mist">
+                        Play short tones when dictation starts, finishes, or cancels.
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={draft.audio.notification_sounds}
+                      label="Notification sounds"
+                      onChange={(next) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          audio: { ...prev.audio, notification_sounds: next },
+                        }))
+                      }
+                    />
+                  </div>
+                </div>
+              ) : null}
+
+              {activeTab === "hotkeys" ? (
+                <div className="flex flex-col gap-3">
+                  {captureWarning ? (
+                    <p className="rounded-xl border border-warn/40 bg-warn/10 px-4 py-2.5 text-[13px] text-ink">
+                      {captureWarning}
+                    </p>
+                  ) : null}
+
+                  <div className="divide-y divide-rim/70 rounded-xl border border-rim bg-deck/45">
+                    {hotkeyRows.map((row) => {
+                      const isCapturing = capturingField === row.key;
+                      return (
+                        <div key={row.key} className="px-5 py-4">
+                          <div className="flex items-center justify-between gap-4">
+                            <div className="min-w-0">
+                              <label
+                                htmlFor={`hotkey-${row.key}`}
+                                className="block text-sm font-medium text-ink"
+                              >
+                                {row.label}
+                              </label>
+                              <p className="mt-0.5 text-[13px] text-mist">
+                                {row.hint}
+                              </p>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-2">
+                              <input
+                                id={`hotkey-${row.key}`}
+                                type="text"
+                                value={isCapturing ? "Press key…" : row.value}
+                                readOnly={isCapturing}
+                                placeholder={row.placeholder}
+                                onChange={(e) => row.onChange(e.target.value)}
+                                className={`w-28 rounded-[8px] border border-b-[3px] bg-night px-2.5 py-1.5 text-center font-mono text-[13px] font-semibold select-text ${
+                                  isCapturing
+                                    ? "border-cyan text-cyan shadow-[0_0_16px_rgba(0,229,255,0.2)]"
+                                    : row.error
+                                      ? "border-bad text-bad"
+                                      : "border-rim text-ink"
+                                }`}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setCaptureWarning(null);
+                                  setCapturingField(isCapturing ? null : row.key);
+                                }}
+                                className={
+                                  isCapturing ? "wk-btn-primary" : "wk-btn-ghost"
+                                }
+                              >
+                                {isCapturing ? "Cancel" : "Capture"}
+                              </button>
+                            </div>
+                          </div>
+
+                          {row.error ? (
+                            <p
+                              role="alert"
+                              className="mt-2 text-[13px] text-bad"
+                            >
+                              {row.error}
+                            </p>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+
+              {activeTab === "overlay" ? (
+                <div className="space-y-5 rounded-xl border border-rim bg-deck/45 p-5">
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <span className="block text-sm font-medium text-ink">
+                        Show status overlay
+                      </span>
+                      <p className="mt-0.5 text-[13px] text-mist">
+                        Display a floating pill near the screen edge while dictating.
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={draft.overlay.enabled}
+                      label="Show status overlay"
+                      onChange={(next) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          overlay: { ...prev.overlay, enabled: next },
+                        }))
+                      }
+                    />
+                  </div>
+
+                  <div className="border-t border-rim/70 pt-4">
+                    <span
+                      id="settings-overlay-position-label"
+                      className="block text-sm font-medium text-ink"
+                    >
+                      Corner position
+                    </span>
+                    <div
+                      role="radiogroup"
+                      aria-labelledby="settings-overlay-position-label"
+                      className="mt-2 grid grid-cols-4 gap-1 rounded-[10px] border border-rim bg-night p-1"
+                    >
+                      {OVERLAY_POSITION_OPTIONS.map((opt) => {
+                        const selected = draft.overlay.position === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            onClick={() =>
+                              updateDraft((prev) => ({
+                                ...prev,
+                                overlay: {
+                                  ...prev.overlay,
+                                  position: opt.value,
+                                },
+                              }))
+                            }
+                            className={`cursor-pointer rounded-[7px] px-2 py-1.5 text-[13px] font-medium transition-colors ${
+                              selected
+                                ? "bg-deck text-ink shadow-[inset_0_0_0_1px_var(--color-cyan)]"
+                                : "text-mist hover:text-ink"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="mt-1.5 text-[13px] text-mist">
+                      Choose which corner of your primary monitor holds the status pill.
+                    </p>
+                  </div>
+
+                  <div className="border-t border-rim/70 pt-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="settings-overlay-opacity"
+                        className="text-sm font-medium text-ink"
+                      >
+                        Opacity
+                      </label>
+                      <span className="font-mono text-[13px] tabular-nums text-ink">
+                        {Math.round(draft.overlay.opacity * 100)}%
+                      </span>
                     </div>
                     <input
-                      id="settings-overlay-font-size"
-                      type="number"
-                      min={8}
-                      max={72}
-                      step={1}
-                      value={draft.overlay.font_size}
-                      onChange={(e) => {
-                        const parsed = Number.parseInt(e.target.value, 10);
+                      id="settings-overlay-opacity"
+                      type="range"
+                      min={0.1}
+                      max={1.0}
+                      step={0.05}
+                      value={draft.overlay.opacity}
+                      onChange={(e) =>
                         updateDraft((prev) => ({
                           ...prev,
                           overlay: {
                             ...prev.overlay,
-                            font_size: Number.isNaN(parsed) ? 0 : parsed,
+                            opacity: Number(e.target.value),
                           },
-                        }));
-                      }}
-                      className="w-20 rounded-lg border border-white/[0.1] bg-[#0b0c0f] px-2.5 py-1.5 text-center font-mono text-xs text-zinc-100 outline-none focus:border-emerald-500/60"
+                        }))
+                      }
+                      className="mt-2 w-full accent-cyan"
+                    />
+                    <p className="mt-1 text-[13px] text-mist">
+                      Adjust how transparent the floating overlay pill appears.
+                    </p>
+                  </div>
+
+                  <div className="border-t border-rim/70 pt-4">
+                    <div className="flex items-center justify-between gap-4">
+                      <div>
+                        <label
+                          htmlFor="settings-overlay-font-size"
+                          className="block text-sm font-medium text-ink"
+                        >
+                          Font size
+                        </label>
+                        <p className="mt-0.5 text-[13px] text-mist">
+                          Text size in points inside the floating overlay pill.
+                        </p>
+                      </div>
+                      <input
+                        id="settings-overlay-font-size"
+                        type="number"
+                        min={8}
+                        max={72}
+                        step={1}
+                        value={draft.overlay.font_size}
+                        onChange={(e) => {
+                          const parsed = Number.parseInt(e.target.value, 10);
+                          updateDraft((prev) => ({
+                            ...prev,
+                            overlay: {
+                              ...prev.overlay,
+                              font_size: Number.isNaN(parsed) ? 0 : parsed,
+                            },
+                          }));
+                        }}
+                        className="w-20 rounded-[9px] border border-rim bg-night px-2.5 py-1.5 text-center font-mono text-sm tabular-nums text-ink"
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {activeTab === "system" ? (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-4 rounded-xl border border-rim bg-deck/45 p-5">
+                    <div className="min-w-0">
+                      <span className="block text-sm font-medium text-ink">
+                        Start WhispeRRust with Windows
+                      </span>
+                      <p className="mt-0.5 text-[13px] text-mist">
+                        Launch automatically in the system tray when you sign in.
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={autostart}
+                      label="Start WhispeRRust with Windows"
+                      onChange={setAutostart}
                     />
                   </div>
-                </div>
-              </div>
-            ) : null}
 
-            {activeTab === "history" ? (
-              <div className="flex min-h-0 flex-1 flex-col">
-                <HistoryCard
-                  entries={historyEntries}
-                  isLoading={isHistoryLoading}
-                  isClearing={isHistoryClearing}
-                  error={historyError}
-                  onClear={onClearHistory}
-                />
-              </div>
-            ) : null}
-
-            {activeTab === "system" ? (
-              <div className="flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#13161c] px-3.5 py-3">
-                  <div className="min-w-0">
-                    <span className="text-xs font-medium text-zinc-200">
-                      Start WhispeRRust with Windows
-                    </span>
-                    <p className="mt-0.5 text-[11px] text-zinc-400">
-                      Launch automatically in the system tray on sign-in.
-                    </p>
-                  </div>
-                  <ToggleSwitch
-                    checked={autostart}
-                    label="Start WhispeRRust with Windows"
-                    onChange={setAutostart}
-                  />
-                </div>
-
-                <div className="rounded-xl border border-white/[0.08] bg-[#13161c] p-3.5">
-                  <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] pb-2.5">
-                    <span className="text-xs font-medium text-zinc-400">
-                      App version
-                    </span>
-                    <span className="font-mono text-xs text-zinc-200">
-                      {systemInfo?.version ?? "—"}
-                    </span>
-                  </div>
-
-                  <div className="pt-2.5">
+                  <div className="space-y-4 rounded-xl border border-rim bg-deck/45 p-5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-zinc-400">
-                        Config file
+                      <div>
+                        <span className="block text-sm font-medium text-ink">
+                          App version
+                        </span>
+                        <p className="mt-0.5 text-[13px] text-mist">
+                          Installed WhispeRRust desktop release.
+                        </p>
+                      </div>
+                      <span className="font-mono text-sm text-ink">
+                        {systemInfo?.version ?? "—"}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => void openConfigFolder()}
-                        className="cursor-pointer rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-zinc-200 transition-colors hover:bg-white/[0.08]"
-                      >
-                        Open folder
-                      </button>
                     </div>
-                    <p className="mt-1.5 break-all rounded-lg border border-white/[0.06] bg-[#0b0c0f] px-2.5 py-1.5 font-mono text-[11px] text-zinc-300 select-text">
-                      {systemInfo?.config_path || "Unavailable"}
-                    </p>
+
+                    <div className="border-t border-rim/70 pt-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <span className="block text-sm font-medium text-ink">
+                            Configuration file
+                          </span>
+                          <p className="mt-0.5 text-[13px] text-mist">
+                            Local TOML file storing your preferences and hotkeys.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void openConfigFolder()}
+                          className="wk-btn-ghost shrink-0"
+                        >
+                          Open folder
+                        </button>
+                      </div>
+                      <p className="mt-2.5 break-all rounded-[9px] border border-rim bg-night px-3 py-2 font-mono text-xs text-mist select-text">
+                        {systemInfo?.config_path || "Unavailable"}
+                      </p>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ) : null}
-          </>
-        ) : null}
-      </section>
-
-      {saveError ? (
-        <div
-          role="alert"
-          className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
-        >
-          {saveError}
-        </div>
-      ) : null}
-
-      {didSave ? (
-        <div
-          role="status"
-          className="flex flex-col gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-100"
-        >
-          {saveOutcome && saveOutcome.restart_required.length > 0 ? (
-            <div className="flex items-center justify-between gap-2">
-              <p className="leading-snug">
-                Restart required for:{" "}
-                <span className="font-semibold">
-                  {saveOutcome.restart_required.join(", ")}
-                </span>
-                .
-              </p>
-              <button
-                type="button"
-                onClick={() => void restartApp()}
-                className="shrink-0 cursor-pointer rounded-lg border border-emerald-400/50 bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-emerald-400"
-              >
-                Restart now
-              </button>
+              ) : null}
             </div>
-          ) : (
-            <p>Settings saved.</p>
-          )}
-          {saveOutcome && saveOutcome.next_load_changes.length > 0 ? (
-            <p className="text-[11px] text-emerald-200/85">
-              {saveOutcome.next_load_changes.join(", ")} changes apply on the
-              next model load.
-            </p>
           ) : null}
-        </div>
-      ) : null}
+        </section>
+      </div>
 
-      <footer className="flex items-center justify-end gap-2 border-t border-white/[0.06] pt-2">
-        <button
-          type="button"
-          onClick={handleCancel}
-          className="cursor-pointer rounded-xl border border-white/[0.08] bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/[0.08]"
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          disabled={!draft || isLoading || isSaving}
-          onClick={() => void save()}
-          className="cursor-pointer rounded-xl border border-emerald-500/40 bg-emerald-500/20 px-4 py-2 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/30 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {isSaving ? "Saving..." : "Save"}
-        </button>
+      <footer className="flex flex-col gap-2.5 border-t border-rim bg-night px-7 py-3.5">
+        {saveError ? (
+          <div
+            role="alert"
+            className="rounded-xl border border-bad/40 bg-bad/10 px-4 py-2 text-[13px] text-ink"
+          >
+            {saveError}
+          </div>
+        ) : null}
+
+        {didSave ? (
+          <div
+            role="status"
+            className={`flex flex-col gap-1.5 rounded-xl border px-4 py-2.5 text-[13px] text-ink ${
+              saveOutcome && saveOutcome.restart_required.length > 0
+                ? "border-warn/40 bg-warn/10"
+                : "border-ok/40 bg-ok/10"
+            }`}
+          >
+            {saveOutcome && saveOutcome.restart_required.length > 0 ? (
+              <div className="flex items-center justify-between gap-3">
+                <p className="leading-snug">
+                  Restart required for:{" "}
+                  <span className="font-semibold">
+                    {saveOutcome.restart_required.join(", ")}
+                  </span>
+                  .
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void restartApp()}
+                  className="wk-btn-primary shrink-0"
+                >
+                  Restart now
+                </button>
+              </div>
+            ) : (
+              <p>Settings saved.</p>
+            )}
+            {saveOutcome && saveOutcome.next_load_changes.length > 0 ? (
+              <p className="text-[12.5px] text-mist">
+                {saveOutcome.next_load_changes.join(", ")} changes apply on the next model load.
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
+        <div className="flex items-center justify-end gap-2.5">
+          <button
+            type="button"
+            disabled={!draft || isLoading || isSaving}
+            onClick={handleReset}
+            className="wk-btn-ghost"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            disabled={!draft || isLoading || isSaving}
+            onClick={() => void save()}
+            className="wk-btn-primary"
+          >
+            {isSaving ? "Saving…" : "Save changes"}
+          </button>
+        </div>
       </footer>
-    </main>
+    </div>
   );
 }

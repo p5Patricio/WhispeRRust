@@ -15,7 +15,6 @@ export type SettingsTab =
   | "audio"
   | "hotkeys"
   | "overlay"
-  | "history"
   | "system";
 
 const EMPTY_HOTKEY_ERRORS: HotkeyFieldErrors = {

@@ -43,6 +43,7 @@ export interface UseEngineResult {
   downloadProgress: ModelDownloadEventPayload | null;
   gameMode: boolean;
   lastTranscript: TranscriptEntry | null;
+  finalTranscriptCount: number;
   isPending: boolean;
   loadEngine: () => Promise<void>;
   toggleGameMode: (nextEnabled: boolean) => Promise<void>;
@@ -62,6 +63,7 @@ export function useEngine(): UseEngineResult {
     useState<ModelDownloadEventPayload | null>(null);
   const [gameMode, setGameMode] = useState<boolean>(false);
   const [lastTranscript, setLastTranscript] = useState<TranscriptEntry | null>(null);
+  const [finalTranscriptCount, setFinalTranscriptCount] = useState<number>(0);
   const [isPending, setIsPending] = useState<boolean>(false);
   const utteranceCompleteRef = useRef<boolean>(true);
 
@@ -88,6 +90,13 @@ export function useEngine(): UseEngineResult {
         );
       } else {
         setDownloadProgress(null);
+      }
+      if (
+        payload.state === "loading" ||
+        payload.state === "downloading" ||
+        payload.state === "ready"
+      ) {
+        setGameMode(false);
       }
     }
     if (payload.model !== undefined) {
@@ -151,19 +160,25 @@ export function useEngine(): UseEngineResult {
           if (!chunkText) {
             if (isFinal) {
               utteranceCompleteRef.current = true;
+              setFinalTranscriptCount((c) => c + 1);
             }
             return;
           }
 
+          const now = new Date();
           setLastTranscript((prev) => ({
             text:
               shouldStartNew || !prev?.text
                 ? chunkText
                 : `${prev.text} ${chunkText}`,
             inferenceMs: event.payload.inference_ms,
-            receivedAt: formatTimestamp(new Date()),
+            receivedAt: formatTimestamp(now),
+            receivedAtMs: now.getTime(),
           }));
           utteranceCompleteRef.current = isFinal;
+          if (isFinal) {
+            setFinalTranscriptCount((c) => c + 1);
+          }
         });
         if (cancelled) {
           unlistenC();
@@ -188,6 +203,7 @@ export function useEngine(): UseEngineResult {
   const loadEngine = useCallback(async () => {
     setIsPending(true);
     setError(null);
+    setGameMode(false);
     try {
       await invoke("engine_load");
     } catch (err) {
@@ -218,6 +234,7 @@ export function useEngine(): UseEngineResult {
     downloadProgress,
     gameMode,
     lastTranscript,
+    finalTranscriptCount,
     isPending,
     loadEngine,
     toggleGameMode,

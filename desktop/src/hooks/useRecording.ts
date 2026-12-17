@@ -4,7 +4,10 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   HotkeyErrorEventPayload,
   RecordingEventPayload,
+  RecordingMode,
 } from "../types/engine";
+
+const TRANSCRIBING_SAFETY_TIMEOUT_MS = 10_000;
 
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -14,15 +17,20 @@ function formatError(err: unknown): string {
 
 export interface UseRecordingOptions {
   engineReady: boolean;
+  finalTranscriptCount?: number;
   onRecordingStart?: () => void;
 }
 
 export interface UseRecordingResult {
   isRecording: boolean;
+  isTranscribing: boolean;
+  recordingMode: RecordingMode;
+  elapsedSeconds: number;
   wasCancelled: boolean;
   recordingError: string | null;
   startRecording: () => Promise<void>;
   stopRecording: () => Promise<void>;
+  clearRecordingError: () => void;
 }
 
 /**
@@ -31,15 +39,21 @@ export interface UseRecordingResult {
  */
 export function useRecording({
   engineReady,
+  finalTranscriptCount = 0,
   onRecordingStart,
 }: UseRecordingOptions): UseRecordingResult {
   const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [isTranscribing, setIsTranscribing] = useState<boolean>(false);
+  const [recordingMode, setRecordingMode] = useState<RecordingMode>("ptt");
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [wasCancelled, setWasCancelled] = useState<boolean>(false);
   const [recordingError, setRecordingError] = useState<string | null>(null);
 
   const pressActiveRef = useRef<boolean>(false);
   const isRecordingRef = useRef<boolean>(false);
+  const wasCancelledRef = useRef<boolean>(false);
   const cancelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const transcribingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onRecordingStartRef = useRef(onRecordingStart);
   onRecordingStartRef.current = onRecordingStart;
 
@@ -48,7 +62,16 @@ export function useRecording({
       clearTimeout(cancelTimerRef.current);
       cancelTimerRef.current = null;
     }
+    wasCancelledRef.current = false;
     setWasCancelled(false);
+  }, []);
+
+  const clearTranscribing = useCallback(() => {
+    if (transcribingTimerRef.current !== null) {
+      clearTimeout(transcribingTimerRef.current);
+      transcribingTimerRef.current = null;
+    }
+    setIsTranscribing(false);
   }, []);
 
   useEffect(() => {
@@ -56,12 +79,32 @@ export function useRecording({
   }, [isRecording]);
 
   useEffect(() => {
+    if (!isRecording) {
+      setElapsedSeconds(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setElapsedSeconds(0);
+    const id = setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 250);
+    return () => clearInterval(id);
+  }, [isRecording]);
+
+  useEffect(() => {
+    if (finalTranscriptCount > 0) {
+      clearTranscribing();
+    }
+  }, [finalTranscriptCount, clearTranscribing]);
+
+  useEffect(() => {
     if (!engineReady) {
       pressActiveRef.current = false;
       setIsRecording(false);
+      clearTranscribing();
       clearCancelBadge();
     }
-  }, [engineReady, clearCancelBadge]);
+  }, [engineReady, clearCancelBadge, clearTranscribing]);
 
   useEffect(() => {
     let cancelled = false;
@@ -76,13 +119,27 @@ export function useRecording({
           (event) => {
             if (cancelled || !event.payload) return;
             const active = Boolean(event.payload.active);
+            const wasActive = isRecordingRef.current;
+            isRecordingRef.current = active;
             setIsRecording(active);
             if (active) {
+              setRecordingMode(event.payload.mode ?? "ptt");
               clearCancelBadge();
+              clearTranscribing();
               setRecordingError(null);
               onRecordingStartRef.current?.();
             } else {
               pressActiveRef.current = false;
+              if (wasActive && !wasCancelledRef.current) {
+                setIsTranscribing(true);
+                if (transcribingTimerRef.current !== null) {
+                  clearTimeout(transcribingTimerRef.current);
+                }
+                transcribingTimerRef.current = setTimeout(() => {
+                  transcribingTimerRef.current = null;
+                  setIsTranscribing(false);
+                }, TRANSCRIBING_SAFETY_TIMEOUT_MS);
+              }
             }
           },
         );
@@ -95,13 +152,17 @@ export function useRecording({
         const unlistenCancelEvent = await listen("recording-cancelled", () => {
           if (cancelled) return;
           pressActiveRef.current = false;
+          isRecordingRef.current = false;
           setIsRecording(false);
+          clearTranscribing();
           if (cancelTimerRef.current !== null) {
             clearTimeout(cancelTimerRef.current);
           }
+          wasCancelledRef.current = true;
           setWasCancelled(true);
           cancelTimerRef.current = setTimeout(() => {
             cancelTimerRef.current = null;
+            wasCancelledRef.current = false;
             setWasCancelled(false);
           }, 1500);
         });
@@ -115,6 +176,7 @@ export function useRecording({
           "hotkey-error",
           (event) => {
             if (cancelled || !event.payload?.message) return;
+            clearTranscribing();
             setRecordingError(event.payload.message);
           },
         );
@@ -144,13 +206,18 @@ export function useRecording({
         clearTimeout(cancelTimerRef.current);
         cancelTimerRef.current = null;
       }
+      if (transcribingTimerRef.current !== null) {
+        clearTimeout(transcribingTimerRef.current);
+        transcribingTimerRef.current = null;
+      }
     };
-  }, [clearCancelBadge]);
+  }, [clearCancelBadge, clearTranscribing]);
 
   const startRecording = useCallback(async () => {
     if (!engineReady || pressActiveRef.current) return;
     pressActiveRef.current = true;
     clearCancelBadge();
+    clearTranscribing();
     setRecordingError(null);
     try {
       await invoke("recording_start");
@@ -158,7 +225,7 @@ export function useRecording({
       pressActiveRef.current = false;
       setRecordingError(formatError(err));
     }
-  }, [engineReady, clearCancelBadge]);
+  }, [engineReady, clearCancelBadge, clearTranscribing]);
 
   const stopRecording = useCallback(async () => {
     if (!pressActiveRef.current && !isRecordingRef.current) return;
@@ -166,15 +233,24 @@ export function useRecording({
     try {
       await invoke("recording_stop");
     } catch (err) {
+      clearTranscribing();
       setRecordingError(formatError(err));
     }
+  }, [clearTranscribing]);
+
+  const clearRecordingError = useCallback(() => {
+    setRecordingError(null);
   }, []);
 
   return {
     isRecording,
+    isTranscribing,
+    recordingMode,
+    elapsedSeconds,
     wasCancelled,
     recordingError,
     startRecording,
     stopRecording,
+    clearRecordingError,
   };
 }

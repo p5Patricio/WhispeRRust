@@ -22,6 +22,56 @@ const DROP_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const WORKER_IDLE_POLL: Duration = Duration::from_millis(5);
 const DRAIN_BATCH_LIMIT: usize = 512;
 
+/// Minimum interval between emitted RMS audio-level samples (~20 Hz).
+pub const AUDIO_LEVEL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Throttles RMS audio-level readings while retaining the peak level observed between emissions.
+#[derive(Debug, Clone)]
+pub struct AudioLevelThrottle {
+    interval: Duration,
+    last_emitted: Option<Instant>,
+    pending_peak: Option<f32>,
+}
+
+impl AudioLevelThrottle {
+    /// Creates a new [`AudioLevelThrottle`] emitting at most once per `interval`.
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_emitted: None,
+            pending_peak: None,
+        }
+    }
+
+    /// Records a sanitized RMS reading (`[0.0, 1.0]`) and returns a throttled peak when due.
+    pub fn observe(&mut self, rms: f32, now: Instant) -> Option<f32> {
+        let clamped = if rms.is_finite() {
+            rms.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let peak = self.pending_peak.map_or(clamped, |prev| prev.max(clamped));
+
+        match self.last_emitted {
+            Some(prev) if now.duration_since(prev) < self.interval => {
+                self.pending_peak = Some(peak);
+                None
+            }
+            _ => {
+                self.last_emitted = Some(now);
+                self.pending_peak = None;
+                Some(peak)
+            }
+        }
+    }
+
+    /// Clears the throttle window and any buffered peak.
+    pub fn reset(&mut self) {
+        self.last_emitted = None;
+        self.pending_peak = None;
+    }
+}
+
 enum WorkerCommand {
     Start {
         epoch: u64,
@@ -37,6 +87,7 @@ struct ActiveSession {
     ring: Arc<DropOldestRingBuffer>,
     resampler: LinearResampler,
     chunker: AudioChunker,
+    level_throttle: AudioLevelThrottle,
     interleaved_buf: Vec<f32>,
     mono_buf: Vec<f32>,
     resampled_buf: Vec<f32>,
@@ -55,6 +106,7 @@ pub struct Recorder {
     dropped_samples: Arc<AtomicU64>,
     is_recording: Arc<AtomicBool>,
     chunk_rx: Receiver<AudioChunk>,
+    level_rx: Receiver<f32>,
 }
 
 impl Recorder {
@@ -67,6 +119,7 @@ impl Recorder {
         let is_recording = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let (chunk_tx, chunk_rx) = crossbeam_channel::bounded(config.chunk_channel_capacity);
+        let (level_tx, level_rx) = crossbeam_channel::bounded(16);
 
         let dropped_worker = Arc::clone(&dropped_samples);
         let recording_worker = Arc::clone(&is_recording);
@@ -74,7 +127,14 @@ impl Recorder {
         let handle = thread::Builder::new()
             .name("wk-audio-worker".to_string())
             .spawn(move || {
-                run_worker(config, cmd_rx, chunk_tx, dropped_worker, recording_worker);
+                run_worker(
+                    config,
+                    cmd_rx,
+                    chunk_tx,
+                    level_tx,
+                    dropped_worker,
+                    recording_worker,
+                );
             })
             .map_err(|_| AudioError::WorkerUnavailable)?;
 
@@ -84,6 +144,7 @@ impl Recorder {
             dropped_samples,
             is_recording,
             chunk_rx,
+            level_rx,
         })
     }
 
@@ -127,6 +188,11 @@ impl Recorder {
         self.chunk_rx.clone()
     }
 
+    /// Returns a receiver handle for throttled RMS audio-level readings (`[0.0, 1.0]`).
+    pub fn audio_levels(&self) -> crossbeam_channel::Receiver<f32> {
+        self.level_rx.clone()
+    }
+
     /// Returns the total number of individual samples dropped due to ring-buffer overflow.
     pub fn dropped_samples(&self) -> u64 {
         self.dropped_samples.load(Ordering::Relaxed)
@@ -153,6 +219,7 @@ fn run_worker(
     config: AudioConfig,
     cmd_rx: Receiver<WorkerCommand>,
     chunk_tx: Sender<AudioChunk>,
+    level_tx: Sender<f32>,
     dropped_samples: Arc<AtomicU64>,
     is_recording: Arc<AtomicBool>,
 ) {
@@ -160,7 +227,7 @@ fn run_worker(
 
     loop {
         if let Some(session) = active.as_mut() {
-            let drained = drain_ring_batch(session, &chunk_tx, DRAIN_BATCH_LIMIT);
+            let drained = drain_ring_batch(session, &chunk_tx, &level_tx, DRAIN_BATCH_LIMIT);
             report_session_warnings(session, false);
 
             if drained > 0 {
@@ -170,6 +237,7 @@ fn run_worker(
                         &config,
                         &mut active,
                         &chunk_tx,
+                        &level_tx,
                         &dropped_samples,
                         &is_recording,
                     ) {
@@ -184,6 +252,7 @@ fn run_worker(
                             &config,
                             &mut active,
                             &chunk_tx,
+                            &level_tx,
                             &dropped_samples,
                             &is_recording,
                         ) {
@@ -192,7 +261,7 @@ fn run_worker(
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
-                        stop_session(&mut active, &chunk_tx, &is_recording);
+                        stop_session(&mut active, &chunk_tx, &level_tx, &is_recording);
                         return;
                     }
                 }
@@ -205,6 +274,7 @@ fn run_worker(
                         &config,
                         &mut active,
                         &chunk_tx,
+                        &level_tx,
                         &dropped_samples,
                         &is_recording,
                     ) {
@@ -217,11 +287,13 @@ fn run_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     cmd: WorkerCommand,
     config: &AudioConfig,
     active: &mut Option<ActiveSession>,
     chunk_tx: &Sender<AudioChunk>,
+    level_tx: &Sender<f32>,
     dropped_samples: &Arc<AtomicU64>,
     is_recording: &Arc<AtomicBool>,
 ) -> bool {
@@ -248,6 +320,7 @@ fn handle_command(
                         ring,
                         resampler,
                         chunker,
+                        level_throttle: AudioLevelThrottle::new(AUDIO_LEVEL_INTERVAL),
                         interleaved_buf: Vec::with_capacity(4096),
                         mono_buf: Vec::with_capacity(2048),
                         resampled_buf: Vec::with_capacity(2048),
@@ -266,31 +339,37 @@ fn handle_command(
             true
         }
         WorkerCommand::Stop(reply) => {
-            stop_session(active, chunk_tx, is_recording);
+            stop_session(active, chunk_tx, level_tx, is_recording);
             let _ = reply.send(Ok(()));
             true
         }
         WorkerCommand::Cancel(reply) => {
-            cancel_session(active, is_recording);
+            cancel_session(active, level_tx, is_recording);
             let _ = reply.send(Ok(()));
             true
         }
         WorkerCommand::Shutdown => {
-            stop_session(active, chunk_tx, is_recording);
+            stop_session(active, chunk_tx, level_tx, is_recording);
             false
         }
     }
 }
 
-fn cancel_session(active: &mut Option<ActiveSession>, is_recording: &Arc<AtomicBool>) {
+fn cancel_session(
+    active: &mut Option<ActiveSession>,
+    level_tx: &Sender<f32>,
+    is_recording: &Arc<AtomicBool>,
+) {
     // Drop the active stream and chunker immediately without draining or flushing a final chunk.
     drop(active.take());
+    let _ = level_tx.try_send(0.0);
     is_recording.store(false, Ordering::Release);
 }
 
 fn stop_session(
     active: &mut Option<ActiveSession>,
     chunk_tx: &Sender<AudioChunk>,
+    level_tx: &Sender<f32>,
     is_recording: &Arc<AtomicBool>,
 ) {
     if let Some(mut session) = active.take() {
@@ -304,10 +383,12 @@ fn stop_session(
             channels,
             &mut session.resampler,
             &mut session.chunker,
+            &mut session.level_throttle,
             &mut session.interleaved_buf,
             &mut session.mono_buf,
             &mut session.resampled_buf,
             chunk_tx,
+            level_tx,
             DRAIN_BATCH_LIMIT,
         ) > 0
         {}
@@ -334,12 +415,14 @@ fn stop_session(
             );
         }
     }
+    let _ = level_tx.try_send(0.0);
     is_recording.store(false, Ordering::Release);
 }
 
 fn drain_ring_batch(
     session: &mut ActiveSession,
     chunk_tx: &Sender<AudioChunk>,
+    level_tx: &Sender<f32>,
     limit: usize,
 ) -> usize {
     let channels = session.capture.channels;
@@ -348,10 +431,12 @@ fn drain_ring_batch(
         channels,
         &mut session.resampler,
         &mut session.chunker,
+        &mut session.level_throttle,
         &mut session.interleaved_buf,
         &mut session.mono_buf,
         &mut session.resampled_buf,
         chunk_tx,
+        level_tx,
         limit,
     )
 }
@@ -362,10 +447,12 @@ fn drain_ring_batch_with_params(
     stream_channels: usize,
     resampler: &mut LinearResampler,
     chunker: &mut AudioChunker,
+    level_throttle: &mut AudioLevelThrottle,
     interleaved_buf: &mut Vec<f32>,
     mono_buf: &mut Vec<f32>,
     resampled_buf: &mut Vec<f32>,
     chunk_tx: &Sender<AudioChunk>,
+    level_tx: &Sender<f32>,
     limit: usize,
 ) -> usize {
     interleaved_buf.clear();
@@ -400,7 +487,13 @@ fn drain_ring_batch_with_params(
     }
 
     resampler.process(mono_buf, resampled_buf);
-    for chunk in chunker.push_samples(resampled_buf) {
+    let (chunks, peak_rms) = chunker.push_samples_with_rms(resampled_buf);
+    if let Some(rms) = peak_rms {
+        if let Some(level) = level_throttle.observe(rms, Instant::now()) {
+            let _ = level_tx.try_send(level);
+        }
+    }
+    for chunk in chunks {
         send_chunk(chunk_tx, chunk);
     }
 

@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::state::ModelDownloadEvent;
@@ -44,6 +45,13 @@ pub enum ModelError {
     Cancelled { model: String },
 }
 
+/// GPU VRAM usage and capacity in gigabytes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct GpuMemory {
+    pub used_gb: f64,
+    pub total_gb: f64,
+}
+
 /// Abstraction for querying GPU VRAM in gigabytes.
 pub trait VramDetector: Send + Sync + 'static {
     fn total_vram_gb(&self) -> Option<f64>;
@@ -53,64 +61,74 @@ pub trait VramDetector: Send + Sync + 'static {
 #[derive(Debug, Default)]
 pub struct NvidiaSmiVramDetector;
 
-impl VramDetector for NvidiaSmiVramDetector {
-    fn total_vram_gb(&self) -> Option<f64> {
-        let mut cmd = Command::new("nvidia-smi");
-        cmd.args([
-            "--query-gpu=memory.total",
-            "--format=csv,noheader,nounits",
-        ])
+fn run_nvidia_smi_query(query: &str) -> Option<String> {
+    let query_arg = format!("--query-gpu={query}");
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([query_arg.as_str(), "--format=csv,noheader,nounits"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-            cmd.creation_flags(CREATE_NO_WINDOW.0);
-        }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        cmd.creation_flags(CREATE_NO_WINDOW.0);
+    }
 
-        let mut child = cmd.spawn().ok()?;
-        let stdout = child.stdout.take()?;
-        let reader_handle = std::thread::spawn(move || {
-            let mut out = String::new();
-            let mut pipe = stdout;
-            let _ = pipe.read_to_string(&mut out);
-            out
-        });
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader_handle = std::thread::spawn(move || {
+        let mut out = String::new();
+        let mut pipe = stdout;
+        let _ = pipe.read_to_string(&mut out);
+        out
+    });
 
-        let timeout = Duration::from_secs(NVIDIA_SMI_TIMEOUT_SECS);
-        let started = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if started.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(_) => {
+    let timeout = Duration::from_secs(NVIDIA_SMI_TIMEOUT_SECS);
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
+                std::thread::sleep(Duration::from_millis(20));
             }
-        };
-
-        let Some(exit_status) = status else {
-            let _ = reader_handle.join();
-            return None;
-        };
-
-        let out = reader_handle.join().ok()?;
-        if !exit_status.success() {
-            return None;
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
         }
-        parse_nvidia_smi_output(&out)
+    };
+
+    let Some(exit_status) = status else {
+        let _ = reader_handle.join();
+        return None;
+    };
+
+    let out = reader_handle.join().ok()?;
+    if !exit_status.success() {
+        return None;
+    }
+    Some(out)
+}
+
+impl NvidiaSmiVramDetector {
+    /// Queries used and total VRAM in gigabytes via `nvidia-smi`.
+    pub fn query_gpu_memory(&self) -> Option<GpuMemory> {
+        run_nvidia_smi_query("memory.used,memory.total")
+            .and_then(|out| parse_nvidia_smi_memory_usage(&out))
+    }
+}
+
+impl VramDetector for NvidiaSmiVramDetector {
+    fn total_vram_gb(&self) -> Option<f64> {
+        run_nvidia_smi_query("memory.total").and_then(|out| parse_nvidia_smi_output(&out))
     }
 }
 
@@ -196,6 +214,26 @@ pub fn parse_nvidia_smi_output(stdout: &str) -> Option<f64> {
         return None;
     }
     Some(mib / 1024.0)
+}
+
+/// Parses `nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits` output (MiB) into GB.
+pub fn parse_nvidia_smi_memory_usage(stdout: &str) -> Option<GpuMemory> {
+    let first_line = stdout.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut parts = first_line.split(',');
+    let used_raw = parts.next()?.trim();
+    let total_raw = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
+    let used_mib: f64 = used_raw.parse().ok()?;
+    let total_mib: f64 = total_raw.parse().ok()?;
+    if !used_mib.is_finite() || used_mib < 0.0 || !total_mib.is_finite() || total_mib <= 0.0 {
+        return None;
+    }
+    Some(GpuMemory {
+        used_gb: used_mib / 1024.0,
+        total_gb: total_mib / 1024.0,
+    })
 }
 
 /// Resolves a configured model name (including `"auto"`) to a concrete Whisper model identifier.
@@ -612,6 +650,37 @@ mod tests {
         assert_eq!(parse_nvidia_smi_output("N/A"), None);
         assert_eq!(parse_nvidia_smi_output("0"), None);
         assert_eq!(parse_nvidia_smi_output("-1024"), None);
+    }
+
+    #[test]
+    fn parse_nvidia_smi_memory_usage_handles_valid_multiline_and_invalid() {
+        assert_eq!(
+            parse_nvidia_smi_memory_usage("1843, 8192\r\n"),
+            Some(GpuMemory {
+                used_gb: 1843.0 / 1024.0,
+                total_gb: 8.0,
+            })
+        );
+        assert_eq!(
+            parse_nvidia_smi_memory_usage("0, 8192\n"),
+            Some(GpuMemory {
+                used_gb: 0.0,
+                total_gb: 8.0,
+            })
+        );
+        assert_eq!(
+            parse_nvidia_smi_memory_usage("512, 4096\n1024, 8192\n"),
+            Some(GpuMemory {
+                used_gb: 0.5,
+                total_gb: 4.0,
+            })
+        );
+        assert_eq!(parse_nvidia_smi_memory_usage(""), None);
+        assert_eq!(parse_nvidia_smi_memory_usage("N/A, N/A"), None);
+        assert_eq!(parse_nvidia_smi_memory_usage("8192"), None);
+        assert_eq!(parse_nvidia_smi_memory_usage("-10, 8192"), None);
+        assert_eq!(parse_nvidia_smi_memory_usage("100, 0"), None);
+        assert_eq!(parse_nvidia_smi_memory_usage("100, -8192"), None);
     }
 
     #[test]

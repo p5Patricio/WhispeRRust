@@ -4,8 +4,24 @@
     {
       "name": "whisperkey-web",
       "runtimeExecutable": "pnpm",
-      "runtimeArgs": ["--dir", "web", "dev", "--port", "5173"],
+      "runtimeArgs": [
+        "--dir",
+        "web",
+        "dev",
+        "--port",
+        "5173"
+      ],
       "port": 5173
+    },
+    {
+      "name": "whisperrust-ui",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": [
+        "--dir",
+        "desktop",
+        "dev"
+      ],
+      "port": 1420
     }
   ]
 }

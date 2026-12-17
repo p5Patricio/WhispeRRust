@@ -2,6 +2,7 @@ import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import logoUrl from "../assets/logo.svg";
 import type {
   OverlayStateEventPayload,
   OverlayStateName,
@@ -10,18 +11,52 @@ import type {
 import "./overlay.css";
 
 interface VisualSpec {
-  dot: string;
   fg: string;
-  pulse: boolean;
+  dotClass: string;
+  pillClass: string;
+  showLogo: boolean;
+  dimLogo?: boolean;
 }
 
 const VISUAL_SPECS: Record<Exclude<OverlayStateName, "hidden">, VisualSpec> = {
-  listening: { dot: "#3B82F6", fg: "#E6EDFB", pulse: true },
-  recording: { dot: "#60A5FA", fg: "#E6EDFB", pulse: true },
-  transcribing: { dot: "#38BDF8", fg: "#E6EDFB", pulse: false },
-  preparing: { dot: "#64748B", fg: "#94A3B8", pulse: true },
-  cancelled: { dot: "#64748B", fg: "#94A3B8", pulse: false },
-  error: { dot: "#F87171", fg: "#E6EDFB", pulse: false },
+  listening: {
+    fg: "#E6EDFB",
+    dotClass: "overlay-dot overlay-dot--active overlay-dot--pulse",
+    pillClass: "overlay-pill overlay-pill--active",
+    showLogo: true,
+  },
+  recording: {
+    fg: "#E6EDFB",
+    dotClass: "overlay-dot overlay-dot--active overlay-dot--pulse",
+    pillClass: "overlay-pill overlay-pill--active",
+    showLogo: true,
+  },
+  transcribing: {
+    fg: "#E6EDFB",
+    dotClass: "overlay-dot overlay-dot--transcribing",
+    pillClass: "overlay-pill",
+    showLogo: true,
+  },
+  preparing: {
+    fg: "#8A96B0",
+    dotClass: "overlay-dot overlay-dot--muted overlay-dot--pulse",
+    pillClass: "overlay-pill",
+    showLogo: true,
+    dimLogo: true,
+  },
+  cancelled: {
+    fg: "#8A96B0",
+    dotClass: "overlay-dot overlay-dot--muted",
+    pillClass: "overlay-pill",
+    showLogo: true,
+    dimLogo: true,
+  },
+  error: {
+    fg: "#E6EDFB",
+    dotClass: "overlay-dot overlay-dot--error",
+    pillClass: "overlay-pill overlay-pill--error",
+    showLogo: false,
+  },
 };
 
 const VALID_POSITIONS = new Set([
@@ -110,19 +145,25 @@ function OverlayApp() {
       <div
         role="status"
         aria-live="polite"
-        className="overlay-pill"
+        className={visual.pillClass}
         style={{
           opacity,
           fontSize: `${fontSize}pt`,
           color: visual.fg,
         }}
       >
-        <span
-          aria-hidden="true"
-          className={visual.pulse ? "overlay-dot overlay-dot--pulse" : "overlay-dot"}
-          style={{ backgroundColor: visual.dot }}
-        />
-        <span>{payload.text}</span>
+        {visual.showLogo ? (
+          <img
+            src={logoUrl}
+            alt=""
+            aria-hidden="true"
+            className={
+              visual.dimLogo ? "overlay-logo overlay-logo--dim" : "overlay-logo"
+            }
+          />
+        ) : null}
+        <span aria-hidden="true" className={visual.dotClass} />
+        <span className="overlay-label">{payload.text}</span>
       </div>
     </div>
   );

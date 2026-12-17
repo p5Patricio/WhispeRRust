@@ -93,19 +93,21 @@ impl AudioChunker {
         }
     }
 
-    /// Feeds resampled 16 kHz mono samples and returns any completed chunks.
-    pub fn push_samples(&mut self, samples: &[f32]) -> Vec<AudioChunk> {
+    /// Feeds resampled 16 kHz mono samples, returning any completed chunks and the peak frame RMS observed.
+    pub fn push_samples_with_rms(&mut self, samples: &[f32]) -> (Vec<AudioChunk>, Option<f32>) {
         let mut emitted = Vec::new();
         if samples.is_empty() {
-            return emitted;
+            return (emitted, None);
         }
 
         let mut buf = std::mem::take(&mut self.pending_frame);
         buf.extend_from_slice(samples);
         let mut offset = 0usize;
+        let mut max_rms: Option<f32> = None;
         while offset + self.frame_samples <= buf.len() {
             let frame = &buf[offset..offset + self.frame_samples];
-            let decision = self.vad.process_frame(frame);
+            let (decision, rms) = self.vad.process_frame_with_rms(frame);
+            max_rms = Some(max_rms.map_or(rms, |prev| prev.max(rms)));
             self.handle_frame(frame, decision, &mut emitted);
             offset += self.frame_samples;
         }
@@ -115,7 +117,12 @@ impl AudioChunker {
         }
         self.pending_frame = buf;
 
-        emitted
+        (emitted, max_rms)
+    }
+
+    /// Feeds resampled 16 kHz mono samples and returns any completed chunks.
+    pub fn push_samples(&mut self, samples: &[f32]) -> Vec<AudioChunk> {
+        self.push_samples_with_rms(samples).0
     }
 
     /// Flushes any active speech buffer when recording stops, returning a final chunk.

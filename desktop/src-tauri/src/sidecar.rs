@@ -18,8 +18,8 @@ use crate::models::{
 };
 use crate::resolver::{default_home_dir, resolve_sidecar_path};
 use crate::state::{
-    EngineState, EngineStateMachine, EngineStatus, HotkeyErrorEvent, ModelDownloadEvent,
-    RecordingEvent, TranscriptEvent, TransitionAction,
+    AudioLevelEvent, EngineState, EngineStateMachine, EngineStatus, HotkeyErrorEvent,
+    ModelDownloadEvent, RecordingEvent, TranscriptEvent, TransitionAction,
 };
 
 /// Errors returned by `SidecarManager` operations.
@@ -50,6 +50,7 @@ pub trait EventSink: Send + Sync + 'static {
     fn emit_recording_cancelled(&self) {}
     fn emit_hotkey_error(&self, _event: HotkeyErrorEvent) {}
     fn emit_transcription_error(&self, _id: u64, _message: String) {}
+    fn emit_audio_level(&self, _event: AudioLevelEvent) {}
     fn log_stderr(&self, line: &str);
 }
 

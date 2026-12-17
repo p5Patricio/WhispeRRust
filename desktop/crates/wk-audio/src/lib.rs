@@ -13,6 +13,6 @@ pub use capture::{deduplicate_device_names, list_input_devices};
 pub use chunker::{AudioChunk, AudioChunker, ChunkerConfig};
 pub use config::{AudioConfig, TARGET_SAMPLE_RATE};
 pub use error::{AudioError, Result};
-pub use recorder::Recorder;
+pub use recorder::{AudioLevelThrottle, Recorder, AUDIO_LEVEL_INTERVAL};
 pub use resample::{downmix_to_mono, LinearResampler};
 pub use vad::{compute_rms, RmsVad, VadConfig, VadDecision};

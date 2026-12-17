@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { HistoryEntry } from "../types/engine";
+import { groupHistoryByDay } from "../utils/formatters";
 
 interface HistoryCardProps {
   entries: HistoryEntry[];
@@ -17,7 +18,6 @@ function formatEntryTime(timestamp: string): string {
   return parsed.toLocaleTimeString([], {
     hour: "2-digit",
     minute: "2-digit",
-    second: "2-digit",
   });
 }
 
@@ -28,7 +28,9 @@ export function HistoryCard({
   error,
   onClear,
 }: HistoryCardProps) {
-  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+  const [query, setQuery] = useState<string>("");
+  const [confirmClear, setConfirmClear] = useState<boolean>(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -39,80 +41,198 @@ export function HistoryCard({
     };
   }, []);
 
-  const handleCopy = async (text: string, index: number) => {
+  useEffect(() => {
+    if (entries.length === 0) {
+      setConfirmClear(false);
+    }
+  }, [entries.length]);
+
+  const filteredEntries = useMemo(() => {
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) {
+      return entries;
+    }
+    return entries.filter((entry) =>
+      entry.text.toLowerCase().includes(trimmed),
+    );
+  }, [entries, query]);
+
+  const dayGroups = useMemo(
+    () => groupHistoryByDay(filteredEntries),
+    [filteredEntries],
+  );
+
+  const handleCopy = async (text: string, key: string) => {
     try {
       await navigator.clipboard.writeText(text);
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
       }
-      setCopiedIndex(index);
+      setCopiedKey(key);
       copyTimerRef.current = setTimeout(() => {
         copyTimerRef.current = null;
-        setCopiedIndex(null);
+        setCopiedKey(null);
       }, 1500);
     } catch {
       // Clipboard write may be unavailable outside secure context.
     }
   };
 
+  const countLabel =
+    entries.length === 1 ? "1 dictation" : `${entries.length} dictations`;
+
   return (
-    <section className="flex flex-[1.3] min-h-[120px] flex-col rounded-xl border border-white/[0.08] bg-[#13161c] p-3.5">
-      <div className="mb-2.5 flex items-center justify-between border-b border-white/[0.06] pb-2">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-          History
-        </h2>
-        <button
-          type="button"
-          disabled={entries.length === 0 || isClearing}
-          onClick={onClear}
-          className="cursor-pointer rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          {isClearing ? "Clearing..." : "Clear"}
-        </button>
-      </div>
+    <div className="grid h-full min-h-0 grid-rows-[auto_1fr]">
+      <header className="flex items-center justify-between gap-4 border-b border-rim px-7 py-[18px]">
+        <div className="flex items-baseline gap-3">
+          <h1 className="font-display text-[17px] font-semibold tracking-[-0.01em] text-ink">
+            History
+          </h1>
+          <span className="text-[13px] text-mist">{countLabel}</span>
+        </div>
 
-      {error ? (
-        <p role="alert" className="mb-2 text-[11px] text-rose-300">
-          {error}
-        </p>
-      ) : null}
-
-      <div className="flex-1 min-h-0 overflow-y-auto pr-1">
-        {isLoading ? (
-          <div className="flex h-full items-center justify-center text-center">
-            <p className="text-xs text-zinc-500">Loading history...</p>
-          </div>
-        ) : entries.length === 0 ? (
-          <div className="flex h-full items-center justify-center text-center">
-            <p className="text-xs text-zinc-500">No history yet.</p>
-          </div>
-        ) : (
-          <ul className="flex flex-col gap-2">
-            {entries.map((entry, index) => (
-              <li
-                key={`${entry.timestamp}-${index}`}
-                className="flex items-start justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2"
+        <div className="flex items-center gap-2">
+          {confirmClear ? (
+            <>
+              <span className="text-[13px] text-mist">Clear all history?</span>
+              <button
+                type="button"
+                disabled={isClearing}
+                onClick={() => setConfirmClear(false)}
+                className="wk-btn-ghost"
               >
-                <div className="min-w-0 flex-1">
-                  <div className="mb-0.5 font-mono text-[10px] text-zinc-500">
-                    {formatEntryTime(entry.timestamp)}
-                  </div>
-                  <p className="break-words text-xs leading-relaxed text-zinc-200 select-text">
-                    {entry.text}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleCopy(entry.text, index)}
-                  className="shrink-0 cursor-pointer rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-1 text-[11px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.08]"
-                >
-                  {copiedIndex === index ? "Copied" : "Copy"}
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isClearing}
+                onClick={() => {
+                  setConfirmClear(false);
+                  onClear();
+                }}
+                className="cursor-pointer rounded-[9px] border border-bad/45 bg-bad/15 px-3.5 py-2 text-sm font-medium leading-none text-bad transition-colors hover:bg-bad/25 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isClearing ? "Clearing…" : "Confirm clear"}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={entries.length === 0 || isClearing}
+              onClick={() => setConfirmClear(true)}
+              className="wk-btn-ghost"
+            >
+              Clear history
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className="flex min-h-0 flex-col gap-4 px-7 py-5">
+        <div className="relative">
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-mist"
+          >
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+          <input
+            type="search"
+            aria-label="Search history"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search dictations…"
+            className="w-full rounded-[10px] border border-rim bg-deck py-2 pr-20 pl-10 text-sm text-ink placeholder:text-mist"
+          />
+          {query ? (
+            <button
+              type="button"
+              onClick={() => setQuery("")}
+              className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded-md px-2 py-1 text-xs font-medium text-mist hover:bg-night hover:text-ink"
+            >
+              Clear
+            </button>
+          ) : null}
+        </div>
+
+        {error ? (
+          <div
+            role="alert"
+            className="rounded-xl border border-bad/40 bg-bad/10 px-4 py-2.5 text-sm text-ink"
+          >
+            {error}
+          </div>
+        ) : null}
+
+        <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+          {isLoading ? (
+            <div className="flex h-full items-center justify-center text-center">
+              <p className="text-sm text-mist">Loading history…</p>
+            </div>
+          ) : entries.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center gap-1.5 text-center">
+              <p className="font-display text-base font-semibold text-ink">
+                No dictations yet
+              </p>
+              <p className="max-w-[40ch] text-sm text-mist">
+                Completed dictations are saved locally and appear here grouped by day.
+              </p>
+            </div>
+          ) : filteredEntries.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
+              <p className="font-display text-base font-semibold text-ink">
+                No matching dictations
+              </p>
+              <p className="text-sm text-mist">
+                Try a different search term or clear the filter.
+              </p>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-6 pb-2">
+              {dayGroups.map((group) => (
+                <section key={group.key} aria-label={group.label}>
+                  <h2 className="mb-2.5 text-[13px] font-medium text-mist">
+                    {group.label}
+                  </h2>
+                  <ul className="flex flex-col gap-2">
+                    {group.entries.map((entry, idx) => {
+                      const rowKey = `${group.key}-${entry.timestamp}-${idx}`;
+                      return (
+                        <li
+                          key={rowKey}
+                          className="flex items-start justify-between gap-4 rounded-xl border border-rim bg-deck/55 px-4 py-3"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="mb-1 text-[12.5px] text-mist tabular-nums">
+                              {formatEntryTime(entry.timestamp)}
+                            </div>
+                            <p className="break-words text-sm leading-relaxed text-ink select-text">
+                              {entry.text}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopy(entry.text, rowKey)}
+                            className="wk-btn-ghost shrink-0 self-center"
+                          >
+                            {copiedKey === rowKey ? "Copied" : "Copy"}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
-    </section>
+    </div>
   );
 }

@@ -1,12 +1,14 @@
 use std::{
     f32::consts::TAU,
     sync::{atomic::AtomicU64, Arc},
+    time::{Duration, Instant},
 };
 
 use wk_audio::{
-    downmix_to_mono,
+    compute_rms, downmix_to_mono,
     ring::{DropOldestRingBuffer, SampleFrame, MAX_CHANNELS},
-    AudioChunk, AudioChunker, AudioConfig, AudioError, ChunkerConfig, LinearResampler, Recorder,
+    AudioChunk, AudioChunker, AudioConfig, AudioError, AudioLevelThrottle, ChunkerConfig,
+    LinearResampler, Recorder, RmsVad, VadConfig, VadDecision, AUDIO_LEVEL_INTERVAL,
     TARGET_SAMPLE_RATE,
 };
 
@@ -212,6 +214,7 @@ fn recorder_api_send_sync_and_config_validation() {
     let rec = Recorder::new(AudioConfig::default()).expect("valid config must construct Recorder");
     assert_eq!(rec.dropped_samples(), 0);
     let _rx: crossbeam_channel::Receiver<AudioChunk> = rec.chunks();
+    let _lvl_rx: crossbeam_channel::Receiver<f32> = rec.audio_levels();
 }
 
 #[test]
@@ -229,4 +232,84 @@ fn chunker_with_epoch_stamps_all_emitted_and_final_chunks() {
     assert!(chunker.push_samples(&speech2).is_empty());
     let final_chunk = chunker.flush_final().expect("expected final chunk");
     assert_eq!(final_chunk.epoch, 7);
+}
+
+#[test]
+fn vad_process_frame_with_rms_matches_compute_rms_and_decision() {
+    let cfg = VadConfig {
+        sample_rate: TARGET_SAMPLE_RATE,
+        frame_ms: 20,
+        rms_threshold: 0.015,
+        hangover_ms: 300,
+    };
+    let mut vad_plain = RmsVad::new(cfg.clone());
+    let mut vad_rms = RmsVad::new(cfg);
+
+    let quiet = silence(TARGET_SAMPLE_RATE, 20);
+    let expected_quiet_rms = compute_rms(&quiet);
+    let (dec1, rms1) = vad_rms.process_frame_with_rms(&quiet);
+    assert_eq!(dec1, vad_plain.process_frame(&quiet));
+    assert_eq!(dec1, VadDecision::Silence);
+    assert!((rms1 - expected_quiet_rms).abs() < 1e-6);
+
+    let speech = sine_wave(TARGET_SAMPLE_RATE, 20, 440.0, 0.25);
+    let expected_speech_rms = compute_rms(&speech);
+    let (dec2, rms2) = vad_rms.process_frame_with_rms(&speech);
+    assert_eq!(dec2, vad_plain.process_frame(&speech));
+    assert_eq!(dec2, VadDecision::SpeechStart);
+    assert!((rms2 - expected_speech_rms).abs() < 1e-6);
+}
+
+#[test]
+fn chunker_push_samples_with_rms_reports_peak_frame_rms() {
+    let mut chunker = AudioChunker::new(ChunkerConfig::default());
+
+    // Fewer samples than one 20 ms frame (320 samples at 16 kHz) -> None.
+    let partial = vec![0.1_f32; 100];
+    let (chunks_partial, rms_partial) = chunker.push_samples_with_rms(&partial);
+    assert!(chunks_partial.is_empty());
+    assert_eq!(rms_partial, None);
+
+    // Complete first frame + two more frames with differing amplitudes -> peak RMS returned.
+    let mut batch = vec![0.05_f32; 220];
+    let frame2 = sine_wave(TARGET_SAMPLE_RATE, 20, 440.0, 0.4);
+    let frame3 = sine_wave(TARGET_SAMPLE_RATE, 20, 440.0, 0.1);
+    let expected_peak = compute_rms(&frame2);
+    batch.extend_from_slice(&frame2);
+    batch.extend_from_slice(&frame3);
+
+    let (chunks, peak) = chunker.push_samples_with_rms(&batch);
+    assert!(chunks.is_empty());
+    let peak = peak.expect("expected Some(peak_rms) when >=1 VAD frame processed");
+    assert!((peak - expected_peak).abs() < 1e-5, "got {peak}, expected {expected_peak}");
+}
+
+#[test]
+fn audio_level_throttle_emits_at_interval_retains_peak_and_clamps() {
+    assert_eq!(AUDIO_LEVEL_INTERVAL, Duration::from_millis(50));
+    let mut throttle = AudioLevelThrottle::new(AUDIO_LEVEL_INTERVAL);
+    let t0 = Instant::now();
+
+    // Emits immediately on first call, clamped to [0.0, 1.0].
+    assert_eq!(throttle.observe(0.25, t0), Some(0.25));
+
+    // Suppressed inside 50 ms window, retaining peak RMS.
+    assert_eq!(throttle.observe(0.10, t0 + Duration::from_millis(10)), None);
+    assert_eq!(throttle.observe(0.72, t0 + Duration::from_millis(25)), None);
+    assert_eq!(throttle.observe(0.30, t0 + Duration::from_millis(40)), None);
+
+    // At >= 50 ms, emits the peak (0.72) observed during the window.
+    assert_eq!(throttle.observe(0.15, t0 + Duration::from_millis(50)), Some(0.72));
+
+    // Clamping and sanitization (> 1.0, < 0.0, NaN, INFINITY).
+    assert_eq!(throttle.observe(1.8, t0 + Duration::from_millis(75)), None);
+    assert_eq!(throttle.observe(0.2, t0 + Duration::from_millis(100)), Some(1.0));
+
+    assert_eq!(throttle.observe(-0.5, t0 + Duration::from_millis(120)), None);
+    assert_eq!(throttle.observe(f32::NAN, t0 + Duration::from_millis(130)), None);
+    assert_eq!(throttle.observe(f32::INFINITY, t0 + Duration::from_millis(150)), Some(0.0));
+
+    // Reset clears throttle state so next call emits immediately.
+    throttle.reset();
+    assert_eq!(throttle.observe(0.4, t0 + Duration::from_millis(155)), Some(0.4));
 }

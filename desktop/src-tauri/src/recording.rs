@@ -1,5 +1,6 @@
 //! Audio capture to inference sidecar wiring and recording lifecycle commands.
 
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::Receiver;
@@ -7,7 +8,7 @@ use wk_audio::{AudioChunk, Recorder, TARGET_SAMPLE_RATE};
 
 use crate::injection::UtteranceGate;
 use crate::sidecar::{EventSink, SidecarError, SidecarManager, SidecarTranscriber};
-use crate::state::{HotkeyErrorEvent, RecordingEvent, RecordingMode};
+use crate::state::{AudioLevelEvent, HotkeyErrorEvent, RecordingEvent, RecordingMode};
 
 /// Abstraction over microphone capture so command handlers can be unit tested without hardware.
 pub trait AudioCapture: Send + Sync {
@@ -216,13 +217,33 @@ pub fn spawn_chunk_forwarder<T: ChunkTranscriber + 'static>(
         .expect("failed to spawn audio chunk forwarder thread")
 }
 
+/// Reads throttled RMS readings from `rx` and forwards sanitized [`AudioLevelEvent`] values to `sink`.
+pub fn forward_audio_levels(rx: Receiver<f32>, sink: &dyn EventSink) {
+    while let Ok(raw) = rx.recv() {
+        let rms = if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        sink.emit_audio_level(AudioLevelEvent { rms });
+    }
+}
+
+/// Spawns a background thread forwarding throttled `wk_audio::Recorder` RMS levels to `sink`.
+pub fn spawn_audio_level_forwarder(rx: Receiver<f32>, sink: Arc<dyn EventSink>) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("wk-audio-level-forwarder".to_string())
+        .spawn(move || forward_audio_levels(rx, sink.as_ref()))
+        .expect("failed to spawn audio level forwarder thread")
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     use super::*;
-    use crate::state::{EngineStatus, TranscriptEvent};
+    use crate::state::{AudioLevelEvent, EngineStatus, TranscriptEvent};
 
     struct FakeCapture {
         start_calls: AtomicUsize,
@@ -324,6 +345,7 @@ mod tests {
         recording_events: Mutex<Vec<RecordingEvent>>,
         cancelled_count: AtomicUsize,
         hotkey_errors: Mutex<Vec<HotkeyErrorEvent>>,
+        audio_levels: Mutex<Vec<AudioLevelEvent>>,
     }
 
     impl EventSink for FakeSink {
@@ -337,6 +359,9 @@ mod tests {
         }
         fn emit_hotkey_error(&self, event: HotkeyErrorEvent) {
             self.hotkey_errors.lock().unwrap().push(event);
+        }
+        fn emit_audio_level(&self, event: AudioLevelEvent) {
+            self.audio_levels.lock().unwrap().push(event);
         }
         fn log_stderr(&self, _line: &str) {}
     }
@@ -588,5 +613,26 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].message.contains("cancel channel closed"));
         assert!(errors[0].message.contains("stop channel closed"));
+    }
+
+    #[test]
+    fn audio_level_forwarder_emits_sanitized_rms_events() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        for &v in &[0.0_f32, 0.25, 1.5, -0.2, f32::NAN, f32::INFINITY] {
+            tx.send(v).unwrap();
+        }
+        drop(tx);
+
+        let sink = FakeSink::default();
+        forward_audio_levels(rx, &sink);
+
+        let levels: Vec<f32> = sink
+            .audio_levels
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.rms)
+            .collect();
+        assert_eq!(levels, vec![0.0, 0.25, 1.0, 0.0, 0.0, 0.0]);
     }
 }
