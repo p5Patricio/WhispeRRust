@@ -14,7 +14,7 @@ use wk_audio::Recorder;
 
 use crate::config::{HotkeysConfig, ToggleKey};
 use crate::injection::UtteranceGate;
-use crate::recording;
+use crate::recording::{self, MaxDurationTimer, TranscriptionLimits};
 use crate::sidecar::{EventSink, SidecarTranscriber};
 use crate::state::{HotkeyErrorEvent, RecordingMode, StartupErrors};
 
@@ -630,6 +630,8 @@ pub fn register_hotkeys(
     transcriber: SidecarTranscriber,
     sink: Arc<dyn EventSink>,
     gate: Arc<UtteranceGate>,
+    limits: Arc<TranscriptionLimits>,
+    max_duration_timer: Arc<MaxDurationTimer>,
     startup_errors: &StartupErrors,
 ) -> CancelShortcutController {
     let (resolved, config_errors) = resolve_configured_shortcuts(hotkeys_cfg);
@@ -651,6 +653,8 @@ pub fn register_hotkeys(
     let worker_transcriber = transcriber.clone();
     let worker_cancel_ctrl = cancel_ctrl.clone();
     let worker_gate = Arc::clone(&gate);
+    let worker_limits = Arc::clone(&limits);
+    let worker_timer = Arc::clone(&max_duration_timer);
     let handler_sink = Arc::clone(&sink);
 
     thread::Builder::new()
@@ -659,14 +663,17 @@ pub fn register_hotkeys(
             while let Ok(work) = rx.recv() {
                 match work {
                     HotkeyWork::Start(mode) => {
-                        match recording::start_recording_with_mode(
+                        match recording::start_recording_with_mode_returning_epoch(
                             recorder.as_ref(),
                             &worker_transcriber,
                             sink.as_ref(),
                             &worker_gate,
                             mode,
                         ) {
-                            Ok(()) => worker_cancel_ctrl.enable(&worker_app),
+                            Ok(epoch) => {
+                                worker_cancel_ctrl.enable(&worker_app);
+                                worker_timer.arm(epoch, worker_limits.max_duration_s());
+                            }
                             Err(err) => {
                                 if let Ok(mut guard) = worker_sm.lock() {
                                     guard.reset_active();
@@ -676,14 +683,18 @@ pub fn register_hotkeys(
                         }
                     }
                     HotkeyWork::Stop => {
+                        worker_timer.disarm();
                         worker_cancel_ctrl.disable(&worker_app);
-                        if let Err(err) =
-                            recording::stop_recording(recorder.as_ref(), sink.as_ref())
-                        {
-                            sink.emit_hotkey_error(HotkeyErrorEvent { message: err });
+                        if recorder.is_recording() {
+                            if let Err(err) =
+                                recording::stop_recording(recorder.as_ref(), sink.as_ref())
+                            {
+                                sink.emit_hotkey_error(HotkeyErrorEvent { message: err });
+                            }
                         }
                     }
                     HotkeyWork::Cancel => {
+                        worker_timer.disarm();
                         worker_cancel_ctrl.disable(&worker_app);
                         if let Err(err) = recording::cancel_recording(
                             recorder.as_ref(),

@@ -393,9 +393,8 @@ fn stop_session(
         ) > 0
         {}
 
-        if let Some(final_chunk) = session.chunker.flush_final() {
-            send_chunk(chunk_tx, final_chunk);
-        }
+        let final_chunk = session.chunker.flush_final();
+        send_chunk(chunk_tx, final_chunk);
 
         let remaining_drops = session.ring.dropped_samples();
         if remaining_drops > session.last_reported_drops {

@@ -1,14 +1,158 @@
 //! Audio capture to inference sidecar wiring and recording lifecycle commands.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use wk_audio::{AudioChunk, Recorder, TARGET_SAMPLE_RATE};
 
 use crate::injection::UtteranceGate;
 use crate::sidecar::{EventSink, SidecarError, SidecarManager, SidecarTranscriber};
-use crate::state::{AudioLevelEvent, HotkeyErrorEvent, RecordingEvent, RecordingMode};
+use crate::state::{AudioLevelEvent, HotkeyErrorEvent, RecordingEvent, RecordingMode, TranscriptEvent};
+
+/// Utterances with RMS below this threshold are treated as silence and discarded without calling Whisper.
+pub const SILENCE_RMS_THRESHOLD: f32 = 0.004;
+
+/// Shared, dynamically updatable duration limits (`min_duration` and `max_duration` in seconds).
+#[derive(Debug)]
+pub struct TranscriptionLimits {
+    min_duration_bits: AtomicU64,
+    max_duration_bits: AtomicU64,
+}
+
+impl TranscriptionLimits {
+    /// Creates a new [`TranscriptionLimits`] store with `min_duration` and `max_duration` in seconds.
+    pub fn new(min_duration: f64, max_duration: f64) -> Self {
+        Self {
+            min_duration_bits: AtomicU64::new(min_duration.to_bits()),
+            max_duration_bits: AtomicU64::new(max_duration.to_bits()),
+        }
+    }
+
+    /// Updates both duration limits atomically for subsequent recordings and chunks.
+    pub fn update(&self, min_duration: f64, max_duration: f64) {
+        self.min_duration_bits
+            .store(min_duration.to_bits(), Ordering::Release);
+        self.max_duration_bits
+            .store(max_duration.to_bits(), Ordering::Release);
+    }
+
+    /// Returns the minimum utterance duration in seconds.
+    pub fn min_duration_s(&self) -> f64 {
+        f64::from_bits(self.min_duration_bits.load(Ordering::Acquire))
+    }
+
+    /// Returns the maximum recording duration in seconds (`0.0` disables the limit).
+    pub fn max_duration_s(&self) -> f64 {
+        f64::from_bits(self.max_duration_bits.load(Ordering::Acquire))
+    }
+}
+
+impl Default for TranscriptionLimits {
+    fn default() -> Self {
+        Self::new(0.3, 600.0)
+    }
+}
+
+#[derive(Default)]
+struct TimerState {
+    deadline: Option<(u64, Instant)>,
+    shutdown: bool,
+}
+
+/// Background timer that triggers automatic recording stop when `transcription.max_duration` elapses.
+pub struct MaxDurationTimer {
+    shared: Arc<(Mutex<TimerState>, Condvar)>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl MaxDurationTimer {
+    /// Spawns the `"wk-max-duration"` timer thread invoking `on_timeout(epoch)` when a deadline expires.
+    pub fn spawn<F>(on_timeout: F) -> Self
+    where
+        F: Fn(u64) + Send + 'static,
+    {
+        let shared = Arc::new((Mutex::new(TimerState::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("wk-max-duration".to_string())
+            .spawn(move || {
+                let mut guard = worker_shared.0.lock().expect("max duration mutex poisoned");
+                loop {
+                    if guard.shutdown {
+                        return;
+                    }
+                    match guard.deadline {
+                        None => {
+                            guard = worker_shared
+                                .1
+                                .wait(guard)
+                                .expect("max duration condvar poisoned");
+                        }
+                        Some((epoch, deadline)) => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                guard.deadline = None;
+                                drop(guard);
+                                on_timeout(epoch);
+                                guard = worker_shared
+                                    .0
+                                    .lock()
+                                    .expect("max duration mutex poisoned");
+                            } else {
+                                let (next, _) = worker_shared
+                                    .1
+                                    .wait_timeout(guard, deadline - now)
+                                    .expect("max duration condvar poisoned");
+                                guard = next;
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn max duration timer thread");
+
+        Self {
+            shared,
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    /// Arms the timer for `epoch` to fire after `max_duration_s` seconds (or disarms if non-positive).
+    pub fn arm(&self, epoch: u64, max_duration_s: f64) {
+        let mut guard = self.shared.0.lock().expect("max duration mutex poisoned");
+        if !max_duration_s.is_finite() || max_duration_s <= 0.0 {
+            guard.deadline = None;
+        } else {
+            guard.deadline = Some((epoch, Instant::now() + Duration::from_secs_f64(max_duration_s)));
+        }
+        self.shared.1.notify_one();
+    }
+
+    /// Disarms any pending max-duration deadline.
+    pub fn disarm(&self) {
+        let mut guard = self.shared.0.lock().expect("max duration mutex poisoned");
+        guard.deadline = None;
+        self.shared.1.notify_one();
+    }
+}
+
+impl Drop for MaxDurationTimer {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.0.lock() {
+            guard.shutdown = true;
+            guard.deadline = None;
+            self.shared.1.notify_all();
+        }
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
 
 /// Abstraction over microphone capture so command handlers can be unit tested without hardware.
 pub trait AudioCapture: Send + Sync {
@@ -84,6 +228,23 @@ impl ChunkTranscriber for SidecarTranscriber {
     }
 }
 
+/// Starts microphone capture only when the inference engine is `Ready`, returning the utterance epoch.
+pub fn start_recording_with_mode_returning_epoch(
+    recorder: &impl AudioCapture,
+    engine: &impl ChunkTranscriber,
+    sink: &dyn EventSink,
+    gate: &UtteranceGate,
+    mode: RecordingMode,
+) -> Result<u64, String> {
+    if !engine.is_ready() {
+        return Err("Cannot start recording: inference engine is not ready.".to_string());
+    }
+    let epoch = gate.begin_utterance();
+    recorder.start_with_epoch(epoch)?;
+    sink.emit_recording(RecordingEvent::started(mode, epoch));
+    Ok(epoch)
+}
+
 /// Starts microphone capture only when the inference engine is `Ready`, emitting `{ active: true }` with mode.
 pub fn start_recording_with_mode(
     recorder: &impl AudioCapture,
@@ -92,13 +253,7 @@ pub fn start_recording_with_mode(
     gate: &UtteranceGate,
     mode: RecordingMode,
 ) -> Result<(), String> {
-    if !engine.is_ready() {
-        return Err("Cannot start recording: inference engine is not ready.".to_string());
-    }
-    let epoch = gate.begin_utterance();
-    recorder.start_with_epoch(epoch)?;
-    sink.emit_recording(RecordingEvent::started(mode, epoch));
-    Ok(())
+    start_recording_with_mode_returning_epoch(recorder, engine, sink, gate, mode).map(|_| ())
 }
 
 /// Starts microphone capture only when the inference engine is `Ready`, defaulting to PTT mode.
@@ -150,6 +305,98 @@ pub fn cancel_recording(
             Err(message)
         }
     }
+}
+
+/// Reads chunks from `rx`, applies the `min_duration` / `SILENCE_RMS_THRESHOLD` discard rule,
+/// and forwards valid segments to `transcriber`, completing empty/silent utterances directly via `sink`.
+pub fn forward_chunks_with_policy<T: ChunkTranscriber + ?Sized>(
+    rx: Receiver<AudioChunk>,
+    transcriber: &T,
+    gate: &UtteranceGate,
+    sink: &dyn EventSink,
+    limits: &TranscriptionLimits,
+) {
+    let mut active_epoch: Option<u64> = None;
+    let mut sent_any_for_epoch = false;
+
+    while let Ok(chunk) = rx.recv() {
+        let id = UtteranceGate::encode_chunk_id(chunk.epoch, chunk.seq);
+        if gate.is_cancelled(id) {
+            continue;
+        }
+        if active_epoch != Some(chunk.epoch) {
+            active_epoch = Some(chunk.epoch);
+            sent_any_for_epoch = false;
+        }
+
+        let min_samples =
+            (limits.min_duration_s().max(0.0) * f64::from(TARGET_SAMPLE_RATE)) as usize;
+        let should_discard = chunk.samples.is_empty()
+            || chunk.samples.len() < min_samples
+            || wk_audio::compute_rms(&chunk.samples) < SILENCE_RMS_THRESHOLD;
+
+        if !chunk.is_final {
+            if should_discard {
+                continue;
+            }
+            match transcriber.transcribe_chunk(
+                id,
+                &chunk.samples,
+                TARGET_SAMPLE_RATE,
+                false,
+            ) {
+                Ok(()) => sent_any_for_epoch = true,
+                Err(err) => {
+                    eprintln!(
+                        "[whisperkey] failed to forward audio chunk {}: {err}",
+                        chunk.seq
+                    );
+                    sink.emit_transcription_error(id, err.to_string());
+                }
+            }
+            continue;
+        }
+
+        if should_discard && !sent_any_for_epoch {
+            sink.emit_transcript(TranscriptEvent {
+                id,
+                text: String::new(),
+                inference_ms: 0,
+                is_final: true,
+            });
+            continue;
+        }
+
+        // Preserve strict FIFO ordering with earlier parts already queued on the sidecar:
+        // an empty sample slice triggers an immediate empty final transcript after prior parts.
+        let samples_to_send: &[f32] = if should_discard { &[] } else { &chunk.samples };
+        if let Err(err) = transcriber.transcribe_chunk(
+            id,
+            samples_to_send,
+            TARGET_SAMPLE_RATE,
+            true,
+        ) {
+            eprintln!(
+                "[whisperkey] failed to forward audio chunk {}: {err}",
+                chunk.seq
+            );
+            sink.emit_transcription_error(id, err.to_string());
+        }
+    }
+}
+
+/// Spawns the background thread forwarding `wk_audio::Recorder` chunks with discard policy and cancellation gating.
+pub fn spawn_chunk_forwarder_with_policy<T: ChunkTranscriber + 'static>(
+    rx: Receiver<AudioChunk>,
+    transcriber: T,
+    gate: Arc<UtteranceGate>,
+    sink: Arc<dyn EventSink>,
+    limits: Arc<TranscriptionLimits>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("wk-audio-forwarder".to_string())
+        .spawn(move || forward_chunks_with_policy(rx, &transcriber, &gate, sink.as_ref(), &limits))
+        .expect("failed to spawn audio chunk forwarder thread")
 }
 
 /// Reads chunks from `rx` and forwards each chunk at 16 kHz, skipping chunks from cancelled epochs.
@@ -634,5 +881,345 @@ mod tests {
             .map(|e| e.rms)
             .collect();
         assert_eq!(levels, vec![0.0, 0.25, 1.0, 0.0, 0.0, 0.0]);
+    }
+
+    fn test_sine_wave(duration_ms: u32, amplitude: f32) -> Vec<f32> {
+        let count = ((u64::from(TARGET_SAMPLE_RATE) * u64::from(duration_ms)) / 1000) as usize;
+        (0..count)
+            .map(|i| {
+                let t = i as f32 / TARGET_SAMPLE_RATE as f32;
+                amplitude * (std::f32::consts::TAU * 440.0 * t).sin()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_short_and_silent_utterances_bypass_sidecar_and_close_pipeline_cleanly() {
+        use std::time::Duration;
+        use tempfile::TempDir;
+        use wk_audio::{AudioChunker, ChunkerConfig};
+        use crate::history::HistoryStore;
+        use crate::injection::{
+            run_injection_loop_with_outcomes, Clipboard, Clock, InjectionError, PasteKeys,
+        };
+        use crate::overlay::{OverlayClock, OverlayState, OverlayStateMachine};
+        use crate::sounds::{Beeper, SoundController};
+
+        struct RecordingPaste(Vec<String>, Arc<Mutex<Option<String>>>);
+        impl PasteKeys for RecordingPaste {
+            fn send_paste(&mut self) -> Result<(), InjectionError> {
+                if let Some(t) = self.1.lock().unwrap().clone() {
+                    self.0.push(t);
+                }
+                Ok(())
+            }
+        }
+        struct FakeClock(Duration);
+        impl Clock for FakeClock {
+            fn now_monotonic(&self) -> Duration {
+                self.0
+            }
+            fn sleep(&mut self, d: Duration) {
+                self.0 += d;
+            }
+        }
+        struct FixedOverlayClock;
+        impl OverlayClock for FixedOverlayClock {
+            fn now(&self) -> Duration {
+                Duration::ZERO
+            }
+        }
+        #[derive(Clone, Default)]
+        struct VecBeeper(Arc<Mutex<Vec<(u32, u32)>>>);
+        impl Beeper for VecBeeper {
+            fn beep(&mut self, f: u32, d: u32) {
+                self.0.lock().unwrap().push((f, d));
+            }
+        }
+
+        let cases: Vec<(&str, Vec<f32>)> = vec![
+            ("empty", Vec::new()),
+            ("short_100ms", test_sine_wave(100, 0.25)),
+            ("silent_1s", vec![0.001_f32; TARGET_SAMPLE_RATE as usize]),
+        ];
+
+        for (label, samples) in cases {
+            let gate = UtteranceGate::new();
+            let epoch = gate.begin_utterance();
+            let mut chunker = AudioChunker::with_epoch(ChunkerConfig::default(), epoch);
+            let mut chunks = chunker.push_samples(&samples);
+            chunks.push(chunker.flush_final());
+
+            let (chunk_tx, chunk_rx) = crossbeam_channel::unbounded();
+            for chunk in chunks {
+                chunk_tx.send(chunk).unwrap();
+            }
+            drop(chunk_tx);
+
+            let (transcript_tx, transcript_rx) = crossbeam_channel::unbounded();
+            struct TranscriptForwardSink {
+                tx: crossbeam_channel::Sender<TranscriptEvent>,
+            }
+            impl EventSink for TranscriptForwardSink {
+                fn emit_status(&self, _: EngineStatus) {}
+                fn emit_transcript(&self, ev: TranscriptEvent) {
+                    let _ = self.tx.send(ev);
+                }
+                fn emit_recording(&self, _: RecordingEvent) {}
+                fn log_stderr(&self, _: &str) {}
+            }
+
+            let transcriber = FakeTranscriber::new(true);
+            let sink = TranscriptForwardSink { tx: transcript_tx };
+            let limits = TranscriptionLimits::new(0.3, 600.0);
+
+            forward_chunks_with_policy(chunk_rx, &transcriber, &gate, &sink, &limits);
+            drop(sink);
+
+            assert!(
+                transcriber.calls.lock().unwrap().is_empty(),
+                "{label}: sidecar must not be called"
+            );
+
+            let emitted: Vec<TranscriptEvent> = transcript_rx.try_iter().collect();
+            assert_eq!(emitted.len(), 1, "{label}: must emit one final transcript");
+            assert!(emitted[0].is_final, "{label}");
+            assert!(emitted[0].text.is_empty(), "{label}");
+
+            let mut overlay_sm = OverlayStateMachine::with_clock(FixedOverlayClock);
+            overlay_sm.on_recording_start(RecordingMode::Ptt, Some(epoch));
+            overlay_sm.on_recording_stop(false);
+
+            let history_dir = TempDir::new().unwrap();
+            let history = HistoryStore::new(history_dir.path());
+            let beeper = VecBeeper::default();
+            let sounds = SoundController::with_beeper(true, beeper.clone());
+
+            let (inj_tx, inj_rx) = crossbeam_channel::unbounded();
+            inj_tx.send(emitted[0].clone()).unwrap();
+            drop(inj_tx);
+
+            let snap = Arc::new(Mutex::new(Some("keep".to_string())));
+            struct SnapClipboard(Arc<Mutex<Option<String>>>);
+            impl Clipboard for SnapClipboard {
+                fn get_text(&mut self) -> Option<String> {
+                    self.0.lock().unwrap().clone()
+                }
+                fn set_text(&mut self, text: &str) -> Result<(), InjectionError> {
+                    *self.0.lock().unwrap() = Some(text.to_string());
+                    Ok(())
+                }
+            }
+            let mut clipboard = SnapClipboard(Arc::clone(&snap));
+            let mut paste = RecordingPaste(Vec::new(), Arc::clone(&snap));
+            let mut clock = FakeClock(Duration::ZERO);
+
+            run_injection_loop_with_outcomes(
+                inj_rx,
+                &mut clipboard,
+                &mut paste,
+                &mut clock,
+                &gate,
+                |outcome| {
+                    overlay_sm.on_transcript(outcome.id, true, false);
+                    if outcome.injected && !outcome.text.is_empty() {
+                        sounds.on_utterance_done();
+                        let _ = history.add_entry(&outcome.text);
+                    }
+                },
+            );
+            drop(sounds);
+
+            assert_eq!(overlay_sm.state(), OverlayState::Hidden, "{label}");
+            assert!(paste.0.is_empty(), "{label}: must not paste");
+            assert!(history.get_entries(None).is_empty(), "{label}: must not write history");
+            assert!(beeper.0.lock().unwrap().is_empty(), "{label}: must not play done sound");
+        }
+    }
+
+    #[test]
+    fn multipart_with_silent_tail_sends_empty_fifo_barrier_to_sidecar() {
+        let gate = UtteranceGate::new();
+        let epoch = gate.begin_utterance();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(AudioChunk {
+            epoch,
+            seq: 0,
+            samples: test_sine_wave(26_000, 0.25),
+            is_final: false,
+        })
+        .unwrap();
+        tx.send(AudioChunk {
+            epoch,
+            seq: 1,
+            samples: vec![0.001_f32; 1_600],
+            is_final: true,
+        })
+        .unwrap();
+        drop(tx);
+
+        let transcriber = FakeTranscriber::new(true);
+        let sink = FakeSink::default();
+        let limits = TranscriptionLimits::new(0.3, 600.0);
+        forward_chunks_with_policy(rx, &transcriber, &gate, &sink, &limits);
+
+        let calls = transcriber.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(!calls[0].is_final);
+        assert!(!calls[0].samples.is_empty());
+        assert!(calls[1].is_final);
+        assert!(calls[1].samples.is_empty(), "trailing silent part must use empty FIFO barrier");
+    }
+
+    #[test]
+    fn l15_regression_1500ms_pause_in_6s_dictation_produces_one_request_and_one_paste() {
+        use std::time::Duration;
+        use tempfile::TempDir;
+        use wk_audio::{AudioChunker, ChunkerConfig};
+        use crate::history::HistoryStore;
+        use crate::injection::{
+            run_injection_loop_with_outcomes, Clipboard, Clock, InjectionError, PasteKeys,
+        };
+        use crate::sounds::{Beeper, SoundController};
+
+        let gate = UtteranceGate::new();
+        let epoch = gate.begin_utterance();
+        let mut chunker = AudioChunker::with_epoch(ChunkerConfig::default(), epoch);
+
+        let mut chunks = Vec::new();
+        chunks.extend(chunker.push_samples(&test_sine_wave(2_000, 0.25)));
+        chunks.extend(chunker.push_samples(&vec![0.0_f32; (1_500 * TARGET_SAMPLE_RATE as usize) / 1000]));
+        chunks.extend(chunker.push_samples(&test_sine_wave(2_500, 0.25)));
+        chunks.push(chunker.flush_final());
+
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].is_final);
+
+        let (chunk_tx, chunk_rx) = crossbeam_channel::unbounded();
+        chunk_tx.send(chunks.pop().unwrap()).unwrap();
+        drop(chunk_tx);
+
+        let transcriber = FakeTranscriber::new(true);
+        let sink = FakeSink::default();
+        let limits = TranscriptionLimits::new(0.3, 600.0);
+        forward_chunks_with_policy(chunk_rx, &transcriber, &gate, &sink, &limits);
+
+        let calls = transcriber.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "expected exactly ONE transcription request");
+        assert!(calls[0].is_final);
+
+        let (inj_tx, inj_rx) = crossbeam_channel::unbounded();
+        inj_tx
+            .send(TranscriptEvent {
+                id: calls[0].id,
+                text: "Hola mundo".to_string(),
+                inference_ms: 20,
+                is_final: true,
+            })
+            .unwrap();
+        drop(inj_tx);
+
+        let snap = Arc::new(Mutex::new(Some("prev".to_string())));
+        struct SnapClipboard(Arc<Mutex<Option<String>>>);
+        impl Clipboard for SnapClipboard {
+            fn get_text(&mut self) -> Option<String> {
+                self.0.lock().unwrap().clone()
+            }
+            fn set_text(&mut self, text: &str) -> Result<(), InjectionError> {
+                *self.0.lock().unwrap() = Some(text.to_string());
+                Ok(())
+            }
+        }
+        struct RecordingPaste(Vec<String>, Arc<Mutex<Option<String>>>);
+        impl PasteKeys for RecordingPaste {
+            fn send_paste(&mut self) -> Result<(), InjectionError> {
+                if let Some(t) = self.1.lock().unwrap().clone() {
+                    self.0.push(t);
+                }
+                Ok(())
+            }
+        }
+        struct FakeClock(Duration);
+        impl Clock for FakeClock {
+            fn now_monotonic(&self) -> Duration {
+                self.0
+            }
+            fn sleep(&mut self, d: Duration) {
+                self.0 += d;
+            }
+        }
+        #[derive(Clone, Default)]
+        struct VecBeeper(Arc<Mutex<Vec<(u32, u32)>>>);
+        impl Beeper for VecBeeper {
+            fn beep(&mut self, f: u32, d: u32) {
+                self.0.lock().unwrap().push((f, d));
+            }
+        }
+
+        let history_dir = TempDir::new().unwrap();
+        let history = HistoryStore::new(history_dir.path());
+        let beeper = VecBeeper::default();
+        let sounds = SoundController::with_beeper(true, beeper.clone());
+        let mut clipboard = SnapClipboard(Arc::clone(&snap));
+        let mut paste = RecordingPaste(Vec::new(), Arc::clone(&snap));
+        let mut clock = FakeClock(Duration::ZERO);
+
+        run_injection_loop_with_outcomes(
+            inj_rx,
+            &mut clipboard,
+            &mut paste,
+            &mut clock,
+            &gate,
+            |outcome| {
+                if outcome.injected && !outcome.text.is_empty() {
+                    sounds.on_utterance_done();
+                    let _ = history.add_entry(&outcome.text);
+                }
+            },
+        );
+        drop(sounds);
+
+        assert_eq!(paste.0, vec!["Hola mundo"]);
+        assert_eq!(history.get_entries(None).len(), 1);
+        assert_eq!(beeper.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn max_duration_timer_fires_disarms_rearms_and_ignores_non_positive() {
+        use std::sync::Condvar;
+        use std::time::Duration;
+
+        let pair = Arc::new((Mutex::new(Vec::<u64>::new()), Condvar::new()));
+        let pair_cb = Arc::clone(&pair);
+        let timer = MaxDurationTimer::spawn(move |epoch| {
+            let mut guard = pair_cb.0.lock().unwrap();
+            guard.push(epoch);
+            pair_cb.1.notify_all();
+        });
+
+        // Disarming before deadline prevents firing.
+        timer.arm(1, 0.08);
+        timer.disarm();
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(pair.0.lock().unwrap().is_empty());
+
+        // Re-arming replaces previous epoch.
+        timer.arm(2, 0.08);
+        timer.arm(3, 0.08);
+        {
+            let mut guard = pair.0.lock().unwrap();
+            while guard.is_empty() {
+                let (next, res) = pair.1.wait_timeout(guard, Duration::from_secs(2)).unwrap();
+                guard = next;
+                assert!(!res.timed_out(), "timed out waiting for max duration callback");
+            }
+            std::thread::sleep(Duration::from_millis(120));
+            assert_eq!(*guard, vec![3]);
+        }
+
+        // Non-positive max_duration does not arm.
+        timer.arm(4, 0.0);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(*pair.0.lock().unwrap(), vec![3]);
     }
 }

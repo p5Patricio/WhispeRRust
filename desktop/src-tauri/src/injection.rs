@@ -156,10 +156,10 @@ impl UtteranceGate {
     }
 }
 
-/// Joins streaming transcript chunks within one utterance and resets on `is_final`.
+/// Buffers transcript parts within one utterance, cleans them, and joins them once on `is_final`.
 #[derive(Debug, Default)]
 pub struct UtteranceJoiner {
-    has_emitted: bool,
+    parts: Vec<String>,
 }
 
 impl UtteranceJoiner {
@@ -168,33 +168,108 @@ impl UtteranceJoiner {
         Self::default()
     }
 
-    /// Resets joiner spacing state for a new utterance.
+    /// Discards any buffered non-final parts for a new or cancelled utterance.
     pub fn reset(&mut self) {
-        self.has_emitted = false;
+        self.parts.clear();
     }
 
-    /// Formats the next transcript segment, prefixing a space after the first segment.
+    /// Buffers a cleaned transcript part and returns the joined utterance text only when `is_final` is true.
     pub fn next_segment(&mut self, text: &str, is_final: bool) -> Option<String> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            if is_final {
-                self.has_emitted = false;
-            }
+        let cleaned = crate::text_clean::clean_transcription(text);
+        if !cleaned.is_empty() {
+            self.parts.push(cleaned);
+        }
+        if !is_final {
             return None;
         }
-
-        let segment = if self.has_emitted {
-            format!(" {trimmed}")
+        let parts = std::mem::take(&mut self.parts);
+        let joined = crate::text_clean::join_cleaned_parts(&parts);
+        if joined.is_empty() {
+            None
         } else {
-            trimmed.to_string()
+            Some(joined)
+        }
+    }
+}
+
+/// Outcome emitted once all parts of an utterance have been resolved at `is_final`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UtteranceOutcome {
+    pub id: u64,
+    pub text: String,
+    pub inference_ms: u64,
+    pub injected: bool,
+}
+
+/// Runs the sequential text injection loop, buffering non-final parts in order, dropping cancelled
+/// utterances via `gate`, injecting once on `is_final`, and invoking `on_utterance_final` for every
+/// non-cancelled final utterance (including empty ones).
+pub fn run_injection_loop_with_outcomes<F>(
+    rx: Receiver<TranscriptEvent>,
+    clipboard: &mut impl Clipboard,
+    paste_keys: &mut impl PasteKeys,
+    clock: &mut impl Clock,
+    gate: &UtteranceGate,
+    mut on_utterance_final: F,
+) where
+    F: FnMut(UtteranceOutcome),
+{
+    let mut joiner = UtteranceJoiner::new();
+    let mut last_epoch = 0u64;
+    let mut total_inference_ms = 0u64;
+
+    while let Ok(event) = rx.recv() {
+        let epoch = event.id >> 32;
+        if gate.is_cancelled(event.id) {
+            if epoch == last_epoch {
+                joiner.reset();
+                total_inference_ms = 0;
+            }
+            continue;
+        }
+        if epoch != last_epoch {
+            joiner.reset();
+            total_inference_ms = 0;
+            last_epoch = epoch;
+        }
+
+        total_inference_ms = total_inference_ms.saturating_add(event.inference_ms);
+        let assembled = joiner.next_segment(&event.text, event.is_final);
+        if !event.is_final {
+            continue;
+        }
+
+        let inference_ms = std::mem::take(&mut total_inference_ms);
+        let mut injected = false;
+        let final_text = match assembled {
+            Some(text) if !gate.is_cancelled(event.id) => {
+                match inject_segment(&text, clipboard, paste_keys, clock) {
+                    Ok(()) => {
+                        injected = true;
+                        text
+                    }
+                    Err(err) => {
+                        eprintln!("[whisperkey] failed to inject transcript {}: {err}", event.id);
+                        text
+                    }
+                }
+            }
+            _ => String::new(),
         };
-        self.has_emitted = !is_final;
-        Some(segment)
+
+        if !gate.is_cancelled(event.id) {
+            on_utterance_final(UtteranceOutcome {
+                id: event.id,
+                text: final_text,
+                inference_ms,
+                injected,
+            });
+        }
     }
 }
 
 /// Runs the sequential text injection loop, dropping cancelled utterances via `gate`,
-/// and invoking `on_utterance_complete` with the joined trimmed text of each completed utterance.
+/// and invoking `on_utterance_complete` with the joined trimmed text of each injected utterance.
 pub fn run_injection_loop_with_callbacks<F>(
     rx: Receiver<TranscriptEvent>,
     clipboard: &mut impl Clipboard,
@@ -205,39 +280,11 @@ pub fn run_injection_loop_with_callbacks<F>(
 ) where
     F: FnMut(String),
 {
-    let mut joiner = UtteranceJoiner::new();
-    let mut accumulated = String::new();
-    let mut last_epoch = 0u64;
-    while let Ok(event) = rx.recv() {
-        let epoch = event.id >> 32;
-        if gate.is_cancelled(event.id) {
-            if epoch == last_epoch {
-                joiner.reset();
-                accumulated.clear();
-            }
-            continue;
+    run_injection_loop_with_outcomes(rx, clipboard, paste_keys, clock, gate, |outcome| {
+        if outcome.injected && !outcome.text.is_empty() {
+            on_utterance_complete(outcome.text);
         }
-        if epoch != last_epoch {
-            joiner.reset();
-            accumulated.clear();
-            last_epoch = epoch;
-        }
-        if let Some(segment) = joiner.next_segment(&event.text, event.is_final) {
-            match inject_segment(&segment, clipboard, paste_keys, clock) {
-                Ok(()) => accumulated.push_str(&segment),
-                Err(err) => {
-                    eprintln!("[whisperkey] failed to inject transcript {}: {err}", event.id);
-                }
-            }
-        }
-        if event.is_final {
-            let completed = std::mem::take(&mut accumulated);
-            let trimmed = completed.trim();
-            if !trimmed.is_empty() && !gate.is_cancelled(event.id) {
-                on_utterance_complete(trimmed.to_string());
-            }
-        }
-    }
+    });
 }
 
 /// Runs the sequential text injection loop, dropping cancelled utterances via `gate`.
@@ -407,9 +454,22 @@ impl InjectionWorker {
 
     /// Spawns the `"wk-text-injector"` worker thread wired to a shared [`UtteranceGate`]
     /// and a completion callback invoked after each non-cancelled utterance finishes injection.
-    pub fn spawn_with_callbacks<F>(gate: Arc<UtteranceGate>, on_utterance_complete: F) -> Self
+    pub fn spawn_with_callbacks<F>(gate: Arc<UtteranceGate>, mut on_utterance_complete: F) -> Self
     where
         F: FnMut(String) + Send + 'static,
+    {
+        Self::spawn_with_outcomes(gate, move |outcome| {
+            if outcome.injected && !outcome.text.is_empty() {
+                on_utterance_complete(outcome.text);
+            }
+        })
+    }
+
+    /// Spawns the `"wk-text-injector"` worker thread wired to a shared [`UtteranceGate`]
+    /// and a callback invoked with the [`UtteranceOutcome`] when each non-cancelled utterance completes.
+    pub fn spawn_with_outcomes<F>(gate: Arc<UtteranceGate>, on_utterance_final: F) -> Self
+    where
+        F: FnMut(UtteranceOutcome) + Send + 'static,
     {
         let (tx, rx) = unbounded::<TranscriptEvent>();
         let handle = thread::Builder::new()
@@ -421,13 +481,13 @@ impl InjectionWorker {
                 #[cfg(not(windows))]
                 let mut paste_keys = UnsupportedPasteKeys;
                 let mut clock = SystemClock::new();
-                run_injection_loop_with_callbacks(
+                run_injection_loop_with_outcomes(
                     rx,
                     &mut clipboard,
                     &mut paste_keys,
                     &mut clock,
                     &gate,
-                    on_utterance_complete,
+                    on_utterance_final,
                 );
             })
             .expect("failed to spawn text injection worker thread");
@@ -728,25 +788,25 @@ mod tests {
     }
 
     #[test]
-    fn utterance_joiner_prefixes_space_after_first_segment() {
+    fn utterance_joiner_buffers_non_final_and_joins_on_final() {
         let mut joiner = UtteranceJoiner::new();
-        assert_eq!(joiner.next_segment("Hello", false).as_deref(), Some("Hello"));
+        assert_eq!(joiner.next_segment("Hello", false), None);
+        assert_eq!(joiner.next_segment("world", false), None);
         assert_eq!(
-            joiner.next_segment("world", false).as_deref(),
-            Some(" world")
+            joiner.next_segment("!", true).as_deref(),
+            Some("Hello world !")
         );
-        assert_eq!(joiner.next_segment("!", true).as_deref(), Some(" !"));
     }
 
     #[test]
     fn utterance_joiner_skips_empty_and_whitespace_segments() {
         let mut joiner = UtteranceJoiner::new();
         assert_eq!(joiner.next_segment("", false), None);
-        assert_eq!(joiner.next_segment("Hello", false).as_deref(), Some("Hello"));
+        assert_eq!(joiner.next_segment("Hello", false), None);
         assert_eq!(joiner.next_segment("   ", false), None);
         assert_eq!(
             joiner.next_segment("world", true).as_deref(),
-            Some(" world")
+            Some("Hello world")
         );
     }
 
@@ -754,10 +814,11 @@ mod tests {
     fn utterance_joiner_resets_after_is_final() {
         let mut joiner = UtteranceJoiner::new();
         assert_eq!(joiner.next_segment("Hello", true).as_deref(), Some("Hello"));
-        assert_eq!(joiner.next_segment("Next", false).as_deref(), Some("Next"));
+        assert_eq!(joiner.next_segment("Next", false), None);
 
-        assert_eq!(joiner.next_segment("", true), None);
+        assert_eq!(joiner.next_segment("", true).as_deref(), Some("Next"));
         assert_eq!(joiner.next_segment("Fresh", true).as_deref(), Some("Fresh"));
+        assert_eq!(joiner.next_segment("", true), None);
     }
 
     #[test]
@@ -812,8 +873,192 @@ mod tests {
 
         run_injection_loop(rx, &mut clipboard, &mut paste, &mut clock);
 
-        assert_eq!(paste.pasted, vec!["Hello", " world", "Again"]);
+        assert_eq!(paste.pasted, vec!["Hello world", "Again"]);
         assert_eq!(snapshot.lock().unwrap().as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn multipart_utterance_strips_ellipses_and_nonspeech_and_pastes_once() {
+        struct RecordingClipboard {
+            snapshot: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Clipboard for RecordingClipboard {
+            fn get_text(&mut self) -> Option<String> {
+                self.snapshot.lock().unwrap().clone()
+            }
+
+            fn set_text(&mut self, text: &str) -> Result<(), InjectionError> {
+                *self.snapshot.lock().unwrap() = Some(text.to_string());
+                Ok(())
+            }
+        }
+
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let snapshot = Arc::new(Mutex::new(Some("keep".to_string())));
+        let mut clipboard = RecordingClipboard {
+            snapshot: Arc::clone(&snapshot),
+        };
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        paste.clipboard_snapshot = Arc::clone(&snapshot);
+        let mut clock = FakeClock::new(ops);
+        let gate = UtteranceGate::new();
+        let e1 = gate.begin_utterance();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(TranscriptEvent {
+            id: UtteranceGate::encode_chunk_id(e1, 0),
+            text: "Primera parte... [BLANK_AUDIO]".to_string(),
+            inference_ms: 10,
+            is_final: false,
+        })
+        .unwrap();
+        tx.send(TranscriptEvent {
+            id: UtteranceGate::encode_chunk_id(e1, 1),
+            text: "segunda parte…".to_string(),
+            inference_ms: 15,
+            is_final: false,
+        })
+        .unwrap();
+        tx.send(TranscriptEvent {
+            id: UtteranceGate::encode_chunk_id(e1, 2),
+            text: "(música) final.".to_string(),
+            inference_ms: 12,
+            is_final: true,
+        })
+        .unwrap();
+        drop(tx);
+
+        let mut completed = Vec::new();
+        run_injection_loop_with_callbacks(
+            rx,
+            &mut clipboard,
+            &mut paste,
+            &mut clock,
+            &gate,
+            |text| completed.push(text),
+        );
+
+        assert_eq!(paste.pasted, vec!["Primera parte segunda parte final."]);
+        assert_eq!(completed, vec!["Primera parte segunda parte final."]);
+    }
+
+    #[test]
+    fn empty_or_nonspeech_final_utterance_emits_empty_outcome_with_zero_pastes() {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let mut clipboard = FakeClipboard::new(Some("old"), Arc::clone(&ops));
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        let mut clock = FakeClock::new(Arc::clone(&ops));
+        let gate = UtteranceGate::new();
+        let e1 = gate.begin_utterance();
+        let e2 = gate.begin_utterance();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tx.send(TranscriptEvent {
+            id: UtteranceGate::encode_chunk_id(e1, 0),
+            text: "".to_string(),
+            inference_ms: 0,
+            is_final: true,
+        })
+        .unwrap();
+        tx.send(TranscriptEvent {
+            id: UtteranceGate::encode_chunk_id(e2, 0),
+            text: "  [BLANK_AUDIO] (applause) ".to_string(),
+            inference_ms: 9,
+            is_final: true,
+        })
+        .unwrap();
+        drop(tx);
+
+        let mut outcomes = Vec::new();
+        run_injection_loop_with_outcomes(
+            rx,
+            &mut clipboard,
+            &mut paste,
+            &mut clock,
+            &gate,
+            |outcome| outcomes.push(outcome),
+        );
+
+        assert!(ops.lock().unwrap().is_empty());
+        assert_eq!(outcomes.len(), 2);
+        assert!(!outcomes[0].injected);
+        assert!(outcomes[0].text.is_empty());
+        assert!(!outcomes[1].injected);
+        assert!(outcomes[1].text.is_empty());
+    }
+
+    #[test]
+    fn cancel_mid_utterance_discards_buffered_parts_and_keeps_next_clean() {
+        struct RecordingClipboard {
+            snapshot: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Clipboard for RecordingClipboard {
+            fn get_text(&mut self) -> Option<String> {
+                self.snapshot.lock().unwrap().clone()
+            }
+
+            fn set_text(&mut self, text: &str) -> Result<(), InjectionError> {
+                *self.snapshot.lock().unwrap() = Some(text.to_string());
+                Ok(())
+            }
+        }
+
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let snapshot = Arc::new(Mutex::new(Some("keep".to_string())));
+        let mut clipboard = RecordingClipboard {
+            snapshot: Arc::clone(&snapshot),
+        };
+        let mut paste = FakePasteKeys::new(Arc::clone(&ops));
+        paste.clipboard_snapshot = Arc::clone(&snapshot);
+        let mut clock = FakeClock::new(ops);
+        let gate = UtteranceGate::new();
+
+        let e1 = gate.begin_utterance();
+        let e1_part0 = UtteranceGate::encode_chunk_id(e1, 0);
+        let e1_part1 = UtteranceGate::encode_chunk_id(e1, 1);
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        // Part 0 arrived before cancel, then user cancels, then part 1 arrives, then e2 runs.
+        tx.send(TranscriptEvent {
+            id: e1_part0,
+            text: "Buffered before cancel".to_string(),
+            inference_ms: 10,
+            is_final: false,
+        })
+        .unwrap();
+        gate.cancel_current();
+        tx.send(TranscriptEvent {
+            id: e1_part1,
+            text: "after cancel".to_string(),
+            inference_ms: 10,
+            is_final: true,
+        })
+        .unwrap();
+
+        let e2 = gate.begin_utterance();
+        tx.send(TranscriptEvent {
+            id: UtteranceGate::encode_chunk_id(e2, 0),
+            text: "Clean next".to_string(),
+            inference_ms: 8,
+            is_final: true,
+        })
+        .unwrap();
+        drop(tx);
+
+        let mut completed = Vec::new();
+        run_injection_loop_with_callbacks(
+            rx,
+            &mut clipboard,
+            &mut paste,
+            &mut clock,
+            &gate,
+            |text| completed.push(text),
+        );
+
+        assert_eq!(paste.pasted, vec!["Clean next"]);
+        assert_eq!(completed, vec!["Clean next"]);
     }
 
     #[test]

@@ -78,9 +78,14 @@ fn main() {
                 continue;
             }
             let is_final = extract_bool_field(&line, "is_final").unwrap_or(false);
+            let text = if line.contains("\"samples_f32le_b64\":\"\"") {
+                ""
+            } else {
+                "hello from fake"
+            };
             let _ = writeln!(
                 stdout,
-                "{{\"type\":\"transcript\",\"id\":{id},\"text\":\"hello from fake\",\"inference_ms\":2,\"is_final\":{is_final}}}"
+                "{{\"type\":\"transcript\",\"id\":{id},\"text\":\"{text}\",\"inference_ms\":2,\"is_final\":{is_final}}}"
             );
             let _ = stdout.flush();
         } else if line.contains("\"type\":\"shutdown\"") {

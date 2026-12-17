@@ -174,6 +174,7 @@ pub struct OverlayStateMachine<C: OverlayClock = MonotonicClock> {
     clock: C,
     state: OverlayState,
     active_epoch: Option<u64>,
+    completed_epoch: Option<u64>,
     transcribing_epoch: Option<u64>,
     transcribing_started_at: Option<Duration>,
     last_reported_elapsed_s: Option<u64>,
@@ -187,6 +188,7 @@ impl<C: OverlayClock> OverlayStateMachine<C> {
             clock,
             state: OverlayState::Hidden,
             active_epoch: None,
+            completed_epoch: None,
             transcribing_epoch: None,
             transcribing_started_at: None,
             last_reported_elapsed_s: None,
@@ -212,6 +214,7 @@ impl<C: OverlayClock> OverlayStateMachine<C> {
 
     fn enter_error(&mut self) {
         self.active_epoch = None;
+        self.completed_epoch = None;
         self.clear_transcribing();
         self.state = OverlayState::Error;
         self.auto_hide_at = Some(self.clock.now() + ERROR_AUTO_HIDE);
@@ -228,20 +231,23 @@ impl<C: OverlayClock> OverlayStateMachine<C> {
             || self.transcribing_started_at.is_some()
             || self.auto_hide_at.is_some();
         self.clear_transcribing();
+        self.completed_epoch = None;
         self.auto_hide_at = None;
         self.active_epoch = epoch;
         self.state = next;
         changed
     }
 
-    /// Handles recording stop, transitioning to `Transcribing` unless already cancelled.
+    /// Handles recording stop, transitioning to `Transcribing` unless already cancelled or completed.
     pub fn on_recording_stop(&mut self, was_cancelled: bool) -> bool {
         if !matches!(self.state, OverlayState::Listening | OverlayState::Recording) {
             return false;
         }
         let stopped_epoch = self.active_epoch.take();
+        let already_completed =
+            stopped_epoch.is_some() && stopped_epoch == self.completed_epoch.take();
         self.auto_hide_at = None;
-        if was_cancelled {
+        if was_cancelled || already_completed {
             self.clear_transcribing();
             self.state = OverlayState::Hidden;
             return true;
@@ -256,6 +262,7 @@ impl<C: OverlayClock> OverlayStateMachine<C> {
     /// Handles explicit recording cancellation, showing `Cancelled` with 1.2 s auto-hide.
     pub fn on_recording_cancelled(&mut self) -> bool {
         self.active_epoch = None;
+        self.completed_epoch = None;
         self.clear_transcribing();
         self.state = OverlayState::Cancelled;
         self.auto_hide_at = Some(self.clock.now() + CANCELLED_AUTO_HIDE);
@@ -264,10 +271,19 @@ impl<C: OverlayClock> OverlayStateMachine<C> {
 
     /// Handles an incoming transcript, hiding `Transcribing` once the matching utterance finishes.
     pub fn on_transcript(&mut self, chunk_id: u64, is_final: bool, is_cancelled: bool) -> bool {
-        if is_cancelled || !is_final || self.state != OverlayState::Transcribing {
+        if is_cancelled || !is_final {
             return false;
         }
         let epoch = chunk_id >> 32;
+        if matches!(self.state, OverlayState::Listening | OverlayState::Recording) {
+            if self.active_epoch == Some(epoch) {
+                self.completed_epoch = Some(epoch);
+            }
+            return false;
+        }
+        if self.state != OverlayState::Transcribing {
+            return false;
+        }
         if self
             .transcribing_epoch
             .is_some_and(|expected| expected != epoch)
@@ -313,6 +329,7 @@ impl<C: OverlayClock> OverlayStateMachine<C> {
                     return false;
                 }
                 self.active_epoch = None;
+                self.completed_epoch = None;
                 self.clear_transcribing();
                 self.auto_hide_at = None;
                 self.state = OverlayState::Preparing;
@@ -324,6 +341,7 @@ impl<C: OverlayClock> OverlayStateMachine<C> {
                     OverlayState::Preparing | OverlayState::Cancelled | OverlayState::Error
                 ) {
                     self.active_epoch = None;
+                    self.completed_epoch = None;
                     self.clear_transcribing();
                     self.auto_hide_at = None;
                     self.state = OverlayState::Hidden;
@@ -341,6 +359,7 @@ impl<C: OverlayClock> OverlayStateMachine<C> {
                         | OverlayState::Transcribing
                 ) {
                     self.active_epoch = None;
+                    self.completed_epoch = None;
                     self.clear_transcribing();
                     self.auto_hide_at = None;
                     self.state = OverlayState::Hidden;
@@ -1267,5 +1286,25 @@ mod tests {
             OverlayPosition::from_config_str("unknown"),
             OverlayPosition::BottomRight
         );
+    }
+
+    #[test]
+    fn empty_final_and_early_final_transcript_hide_overlay_without_stuck_transcribing() {
+        let clock = FakeClock::new();
+        let mut sm = OverlayStateMachine::with_clock(clock);
+
+        // Normal empty-final after stop transitions Transcribing -> Hidden.
+        assert!(sm.on_recording_start(RecordingMode::Ptt, Some(1)));
+        assert!(sm.on_recording_stop(false));
+        assert_eq!(sm.state(), OverlayState::Transcribing);
+        assert!(sm.on_transcript(UtteranceGate::encode_chunk_id(1, 0), true, false));
+        assert_eq!(sm.state(), OverlayState::Hidden);
+
+        // Early empty-final racing ahead of on_recording_stop must prevent entering Transcribing.
+        assert!(sm.on_recording_start(RecordingMode::Toggle, Some(2)));
+        assert_eq!(sm.state(), OverlayState::Recording);
+        assert!(!sm.on_transcript(UtteranceGate::encode_chunk_id(2, 0), true, false));
+        assert!(sm.on_recording_stop(false));
+        assert_eq!(sm.state(), OverlayState::Hidden);
     }
 }

@@ -5,9 +5,17 @@ import type {
   HotkeyErrorEventPayload,
   RecordingEventPayload,
   RecordingMode,
+  TranscriptEventPayload,
 } from "../types/engine";
 
-const TRANSCRIBING_SAFETY_TIMEOUT_MS = 10_000;
+const TRANSCRIBING_SAFETY_TIMEOUT_MS = 30_000;
+
+function extractEpoch(chunkId: number | undefined): number | null {
+  if (typeof chunkId !== "number" || !Number.isFinite(chunkId)) {
+    return null;
+  }
+  return Math.floor(chunkId / 4294967296);
+}
 
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -52,6 +60,9 @@ export function useRecording({
   const pressActiveRef = useRef<boolean>(false);
   const isRecordingRef = useRef<boolean>(false);
   const wasCancelledRef = useRef<boolean>(false);
+  const activeEpochRef = useRef<number | null>(null);
+  const transcribingEpochRef = useRef<number | null>(null);
+  const completedEpochRef = useRef<number | null>(null);
   const cancelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const transcribingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onRecordingStartRef = useRef(onRecordingStart);
@@ -100,6 +111,9 @@ export function useRecording({
   useEffect(() => {
     if (!engineReady) {
       pressActiveRef.current = false;
+      activeEpochRef.current = null;
+      transcribingEpochRef.current = null;
+      completedEpochRef.current = null;
       setIsRecording(false);
       clearTranscribing();
       clearCancelBadge();
@@ -110,6 +124,7 @@ export function useRecording({
     let cancelled = false;
     let unlistenRecording: UnlistenFn | undefined;
     let unlistenCancelled: UnlistenFn | undefined;
+    let unlistenTranscript: UnlistenFn | undefined;
     let unlistenHotkeyError: UnlistenFn | undefined;
 
     async function subscribe() {
@@ -123,20 +138,30 @@ export function useRecording({
             isRecordingRef.current = active;
             setIsRecording(active);
             if (active) {
+              activeEpochRef.current = event.payload.epoch ?? null;
+              transcribingEpochRef.current = null;
+              completedEpochRef.current = null;
               setRecordingMode(event.payload.mode ?? "ptt");
               clearCancelBadge();
               clearTranscribing();
               setRecordingError(null);
               onRecordingStartRef.current?.();
             } else {
+              const stoppedEpoch = activeEpochRef.current;
+              activeEpochRef.current = null;
               pressActiveRef.current = false;
-              if (wasActive && !wasCancelledRef.current) {
+              const alreadyCompleted =
+                stoppedEpoch !== null && completedEpochRef.current === stoppedEpoch;
+              completedEpochRef.current = null;
+              if (wasActive && !wasCancelledRef.current && !alreadyCompleted) {
+                transcribingEpochRef.current = stoppedEpoch;
                 setIsTranscribing(true);
                 if (transcribingTimerRef.current !== null) {
                   clearTimeout(transcribingTimerRef.current);
                 }
                 transcribingTimerRef.current = setTimeout(() => {
                   transcribingTimerRef.current = null;
+                  transcribingEpochRef.current = null;
                   setIsTranscribing(false);
                 }, TRANSCRIBING_SAFETY_TIMEOUT_MS);
               }
@@ -153,6 +178,9 @@ export function useRecording({
           if (cancelled) return;
           pressActiveRef.current = false;
           isRecordingRef.current = false;
+          activeEpochRef.current = null;
+          transcribingEpochRef.current = null;
+          completedEpochRef.current = null;
           setIsRecording(false);
           clearTranscribing();
           if (cancelTimerRef.current !== null) {
@@ -172,10 +200,38 @@ export function useRecording({
           unlistenCancelled = unlistenCancelEvent;
         }
 
+        const unlistenTx = await listen<TranscriptEventPayload>(
+          "transcript",
+          (event) => {
+            if (cancelled || !event.payload?.is_final) return;
+            const epoch = extractEpoch(event.payload.id);
+            if (isRecordingRef.current) {
+              if (epoch === null || epoch === activeEpochRef.current) {
+                completedEpochRef.current = activeEpochRef.current;
+              }
+              return;
+            }
+            if (
+              transcribingEpochRef.current === null ||
+              epoch === null ||
+              epoch === transcribingEpochRef.current
+            ) {
+              transcribingEpochRef.current = null;
+              clearTranscribing();
+            }
+          },
+        );
+        if (cancelled) {
+          unlistenTx();
+        } else {
+          unlistenTranscript = unlistenTx;
+        }
+
         const unlistenError = await listen<HotkeyErrorEventPayload>(
           "hotkey-error",
           (event) => {
             if (cancelled || !event.payload?.message) return;
+            transcribingEpochRef.current = null;
             clearTranscribing();
             setRecordingError(event.payload.message);
           },
@@ -201,6 +257,7 @@ export function useRecording({
       cancelled = true;
       unlistenRecording?.();
       unlistenCancelled?.();
+      unlistenTranscript?.();
       unlistenHotkeyError?.();
       if (cancelTimerRef.current !== null) {
         clearTimeout(cancelTimerRef.current);

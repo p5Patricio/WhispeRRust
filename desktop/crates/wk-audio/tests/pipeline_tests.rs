@@ -28,57 +28,133 @@ fn silence(sample_rate: u32, duration_ms: u32) -> Vec<f32> {
 }
 
 #[test]
-fn silence_only_produces_no_chunks() {
-    let mut chunker = AudioChunker::new(ChunkerConfig::default());
+fn silent_quick_press_emits_single_final_chunk() {
+    let mut empty_chunker = AudioChunker::new(ChunkerConfig::default());
+    assert!(empty_chunker.push_samples(&[]).is_empty());
+    let empty_final = empty_chunker.flush_final();
+    assert_eq!(empty_final.epoch, 0);
+    assert_eq!(empty_final.seq, 0);
+    assert!(empty_final.samples.is_empty());
+    assert!(empty_final.is_final);
+
+    let mut silent_chunker = AudioChunker::new(ChunkerConfig::default());
     let buf = silence(TARGET_SAMPLE_RATE, 5_000);
-    let chunks = chunker.push_samples(&buf);
-    assert!(chunks.is_empty(), "pure silence must not emit chunks");
-    assert_eq!(chunker.flush_final(), None);
+    let chunks = silent_chunker.push_samples(&buf);
+    assert!(chunks.is_empty(), "5 s silence must not emit mid-stream chunks");
+    let final_chunk = silent_chunker.flush_final();
+    assert_eq!(final_chunk.epoch, 0);
+    assert_eq!(final_chunk.seq, 0);
+    assert!(final_chunk.is_final);
+    assert_eq!(final_chunk.samples.len(), 5 * TARGET_SAMPLE_RATE as usize);
 }
 
 #[test]
-fn speech_then_300ms_silence_emits_one_non_final_chunk() {
+fn short_utterance_with_1500ms_thinking_pause_emits_single_final_chunk_on_stop() {
     let mut chunker = AudioChunker::new(ChunkerConfig::default());
 
-    let speech = sine_wave(TARGET_SAMPLE_RATE, 1_000, 440.0, 0.25);
-    assert!(chunker.push_samples(&speech).is_empty());
+    let part1 = sine_wave(TARGET_SAMPLE_RATE, 2_000, 440.0, 0.25);
+    let pause = silence(TARGET_SAMPLE_RATE, 1_500);
+    let part2 = sine_wave(TARGET_SAMPLE_RATE, 2_500, 440.0, 0.25);
 
-    // 200 ms silence is below the 300 ms hangover threshold -> still buffering.
-    let partial_silence = silence(TARGET_SAMPLE_RATE, 200);
-    assert!(chunker.push_samples(&partial_silence).is_empty());
+    assert!(chunker.push_samples(&part1).is_empty());
+    assert!(chunker.push_samples(&pause).is_empty());
+    assert!(chunker.push_samples(&part2).is_empty());
 
-    // Another 100 ms reaches 300 ms -> chunk is emitted with is_final = false.
-    let rest_silence = silence(TARGET_SAMPLE_RATE, 100);
-    let emitted = chunker.push_samples(&rest_silence);
-    assert_eq!(emitted.len(), 1);
-    assert_eq!(emitted[0].seq, 0);
-    assert!(!emitted[0].is_final);
-    assert!(!emitted[0].samples.is_empty());
-
-    // Nothing left in the speech buffer afterward.
-    assert_eq!(chunker.flush_final(), None);
+    let final_chunk = chunker.flush_final();
+    assert_eq!(final_chunk.seq, 0);
+    assert!(final_chunk.is_final);
+    assert_eq!(final_chunk.samples.len(), 6 * TARGET_SAMPLE_RATE as usize);
 }
 
 #[test]
-fn continuous_10s_speech_cuts_at_8s_and_keeps_rest() {
+fn long_40s_with_pause_at_27s_splits_at_pause_then_emits_final() {
     let mut chunker = AudioChunker::new(ChunkerConfig::default());
-    let speech_10s = sine_wave(TARGET_SAMPLE_RATE, 10_000, 440.0, 0.25);
 
-    let emitted = chunker.push_samples(&speech_10s);
-    assert_eq!(emitted.len(), 1, "10 s continuous speech must hard-cut once at 8 s");
+    let speech1 = sine_wave(TARGET_SAMPLE_RATE, 27_000, 440.0, 0.25);
+    let pause = silence(TARGET_SAMPLE_RATE, 500);
+    let speech2 = sine_wave(TARGET_SAMPLE_RATE, 12_500, 440.0, 0.25);
+
+    let mut emitted = Vec::new();
+    emitted.extend(chunker.push_samples(&speech1));
+    emitted.extend(chunker.push_samples(&pause));
+    emitted.extend(chunker.push_samples(&speech2));
+
+    assert_eq!(emitted.len(), 1, "expected 1 non-final pause split for 40 s audio");
     assert_eq!(emitted[0].seq, 0);
     assert!(!emitted[0].is_final);
-    assert_eq!(emitted[0].samples.len(), 8 * TARGET_SAMPLE_RATE as usize);
+    assert!(
+        emitted[0].samples.len() >= 27 * TARGET_SAMPLE_RATE as usize
+            && emitted[0].samples.len() < 28 * TARGET_SAMPLE_RATE as usize,
+        "expected split near 27 s pause, got {} samples",
+        emitted[0].samples.len()
+    );
 
-    // Remaining 2 s stay buffered until flushed or followed by hangover silence.
-    assert_eq!(chunker.buffered_samples(), 2 * TARGET_SAMPLE_RATE as usize);
-
-    let final_chunk = chunker
-        .flush_final()
-        .expect("remaining 2 s of speech should flush as final chunk");
+    let final_chunk = chunker.flush_final();
     assert_eq!(final_chunk.seq, 1);
     assert!(final_chunk.is_final);
-    assert_eq!(final_chunk.samples.len(), 2 * TARGET_SAMPLE_RATE as usize);
+    assert_eq!(
+        emitted[0].samples.len() + final_chunk.samples.len(),
+        40 * TARGET_SAMPLE_RATE as usize
+    );
+}
+
+#[test]
+fn long_40s_without_pause_hard_cuts_at_30s_at_quietest_frame() {
+    let mut chunker = AudioChunker::new(ChunkerConfig::default());
+
+    let almost_30s = sine_wave(TARGET_SAMPLE_RATE, 29_900, 440.0, 0.25);
+    assert!(
+        chunker.push_samples(&almost_30s).is_empty(),
+        "continuous speech below 30 s without pause must keep accumulating"
+    );
+
+    let trigger_30s = sine_wave(TARGET_SAMPLE_RATE, 100, 440.0, 0.25);
+    let emitted = chunker.push_samples(&trigger_30s);
+    assert_eq!(emitted.len(), 1, "reaching 30 s without pause must hard-cut");
+    assert_eq!(emitted[0].seq, 0);
+    assert!(!emitted[0].is_final);
+    assert!(
+        emitted[0].samples.len() > 24 * TARGET_SAMPLE_RATE as usize
+            && emitted[0].samples.len() <= 30 * TARGET_SAMPLE_RATE as usize,
+        "hard cut length out of (24s..=30s): {}",
+        emitted[0].samples.len()
+    );
+
+    let rest_10s = sine_wave(TARGET_SAMPLE_RATE, 10_000, 440.0, 0.25);
+    assert!(chunker.push_samples(&rest_10s).is_empty());
+
+    let final_chunk = chunker.flush_final();
+    assert_eq!(final_chunk.seq, 1);
+    assert!(final_chunk.is_final);
+    assert_eq!(
+        emitted[0].samples.len() + final_chunk.samples.len(),
+        40 * TARGET_SAMPLE_RATE as usize
+    );
+
+    // Also verify the hard cut picks the quietest frame (even if > 0.015) inside the last 6 s.
+    let mut dip_chunker = AudioChunker::new(ChunkerConfig::default());
+    let before_dip = sine_wave(TARGET_SAMPLE_RATE, 27_500, 440.0, 0.25);
+    let quiet_dip = sine_wave(TARGET_SAMPLE_RATE, 100, 440.0, 0.05); // RMS ~0.035 > 0.015
+    let after_dip = sine_wave(TARGET_SAMPLE_RATE, 12_400, 440.0, 0.25);
+
+    let mut dip_emitted = Vec::new();
+    dip_emitted.extend(dip_chunker.push_samples(&before_dip));
+    dip_emitted.extend(dip_chunker.push_samples(&quiet_dip));
+    dip_emitted.extend(dip_chunker.push_samples(&after_dip));
+
+    assert_eq!(dip_emitted.len(), 1);
+    let expected_dip_start = (27_500 * TARGET_SAMPLE_RATE as usize) / 1000;
+    let expected_dip_end = (27_600 * TARGET_SAMPLE_RATE as usize) / 1000;
+    assert!(
+        (expected_dip_start..expected_dip_end).contains(&dip_emitted[0].samples.len()),
+        "expected hard cut inside quiet dip [{expected_dip_start}..{expected_dip_end}), got {}",
+        dip_emitted[0].samples.len()
+    );
+    let dip_final = dip_chunker.flush_final();
+    assert_eq!(
+        dip_emitted[0].samples.len() + dip_final.samples.len(),
+        40 * TARGET_SAMPLE_RATE as usize
+    );
 }
 
 #[test]
@@ -88,44 +164,39 @@ fn stop_mid_speech_emits_final_chunk() {
 
     assert!(chunker.push_samples(&speech).is_empty());
 
-    let final_chunk = chunker
-        .flush_final()
-        .expect("stop mid-speech must emit a final chunk");
+    let final_chunk = chunker.flush_final();
     assert_eq!(final_chunk.seq, 0);
     assert!(final_chunk.is_final);
     assert_eq!(final_chunk.samples.len(), (1_200 * TARGET_SAMPLE_RATE as usize) / 1000);
 }
 
 #[test]
-fn pre_roll_included_before_speech_onset() {
+fn leading_quiet_audio_is_preserved_in_utterance() {
     let mut chunker = AudioChunker::new(ChunkerConfig::default());
 
-    // 500 ms quiet marker below the 0.015 RMS threshold.
     let marker_val = 0.002_f32;
     let quiet_marker = vec![marker_val; (500 * TARGET_SAMPLE_RATE as usize) / 1000];
     assert!(chunker.push_samples(&quiet_marker).is_empty());
 
-    // 400 ms speech + 300 ms silence.
     let speech = sine_wave(TARGET_SAMPLE_RATE, 400, 440.0, 0.30);
     assert!(chunker.push_samples(&speech).is_empty());
 
     let trailing_silence = silence(TARGET_SAMPLE_RATE, 300);
-    let emitted = chunker.push_samples(&trailing_silence);
-    assert_eq!(emitted.len(), 1);
+    assert!(chunker.push_samples(&trailing_silence).is_empty());
 
-    let pre_roll_samples = (200 * TARGET_SAMPLE_RATE as usize) / 1000;
-    let speech_samples = (400 * TARGET_SAMPLE_RATE as usize) / 1000;
-    let hangover_samples = (300 * TARGET_SAMPLE_RATE as usize) / 1000;
+    let final_chunk = chunker.flush_final();
+    assert!(final_chunk.is_final);
+    assert_eq!(final_chunk.seq, 0);
     assert_eq!(
-        emitted[0].samples.len(),
-        pre_roll_samples + speech_samples + hangover_samples
+        final_chunk.samples.len(),
+        (1_200 * TARGET_SAMPLE_RATE as usize) / 1000
     );
 
-    // First 200 ms of the emitted chunk must be the retained pre-roll marker.
-    for (idx, &s) in emitted[0].samples[..pre_roll_samples].iter().enumerate() {
+    let marker_len = (500 * TARGET_SAMPLE_RATE as usize) / 1000;
+    for (idx, &s) in final_chunk.samples[..marker_len].iter().enumerate() {
         assert!(
             (s - marker_val).abs() < 1e-6,
-            "expected pre-roll marker at sample {idx}, got {s}"
+            "expected leading quiet marker at sample {idx}, got {s}"
         );
     }
 }
@@ -205,7 +276,7 @@ fn recorder_api_send_sync_and_config_validation() {
     assert_send_sync::<Recorder>();
 
     let bad_cfg = AudioConfig {
-        vad_frame_ms: 0,
+        frame_ms: 0,
         ..AudioConfig::default()
     };
     let err = Recorder::new(bad_cfg).err().expect("invalid config must fail");
@@ -220,18 +291,22 @@ fn recorder_api_send_sync_and_config_validation() {
 #[test]
 fn chunker_with_epoch_stamps_all_emitted_and_final_chunks() {
     let mut chunker = AudioChunker::with_epoch(ChunkerConfig::default(), 7);
-    let speech = sine_wave(TARGET_SAMPLE_RATE, 400, 440.0, 0.25);
+    let speech = sine_wave(TARGET_SAMPLE_RATE, 27_000, 440.0, 0.25);
     assert!(chunker.push_samples(&speech).is_empty());
 
-    let hangover = silence(TARGET_SAMPLE_RATE, 300);
-    let emitted = chunker.push_samples(&hangover);
+    let pause = silence(TARGET_SAMPLE_RATE, 500);
+    let emitted = chunker.push_samples(&pause);
     assert_eq!(emitted.len(), 1);
     assert_eq!(emitted[0].epoch, 7);
+    assert_eq!(emitted[0].seq, 0);
+    assert!(!emitted[0].is_final);
 
     let speech2 = sine_wave(TARGET_SAMPLE_RATE, 300, 440.0, 0.25);
     assert!(chunker.push_samples(&speech2).is_empty());
-    let final_chunk = chunker.flush_final().expect("expected final chunk");
+    let final_chunk = chunker.flush_final();
     assert_eq!(final_chunk.epoch, 7);
+    assert_eq!(final_chunk.seq, 1);
+    assert!(final_chunk.is_final);
 }
 
 #[test]

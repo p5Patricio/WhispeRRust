@@ -14,6 +14,7 @@ pub mod settings;
 pub mod sidecar;
 pub mod sounds;
 pub mod state;
+pub mod text_clean;
 pub mod tray;
 
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,7 @@ use crate::history::{HistoryEntry, HistoryWorker};
 use crate::hotkeys::{CancelShortcutController, HotkeyStateMachine};
 use crate::injection::{InjectionWorker, UtteranceGate};
 use crate::overlay::{OverlayController, OverlayStateEvent, OVERLAY_WINDOW_LABEL};
+use crate::recording::{MaxDurationTimer, TranscriptionLimits};
 use crate::settings::{
     AudioDeviceOption, HotkeyFieldErrors, ModelsOverview, SaveConfigOutcome, SystemInfo,
 };
@@ -84,11 +86,7 @@ impl EventSink for TauriEventSink {
         if self.gate.is_cancelled(event.id) {
             return;
         }
-        self.overlay.on_transcript(&event, &self.gate);
-        self.injector.enqueue(event.clone());
-        if let Err(err) = self.app.emit("transcript", event) {
-            eprintln!("[whisperkey] failed to emit transcript: {err}");
-        }
+        self.injector.enqueue(event);
     }
 
     fn emit_recording(&self, event: RecordingEvent) {
@@ -159,6 +157,7 @@ fn save_config(
     new_config: Config,
     config: State<'_, Mutex<Config>>,
     manager: State<'_, SidecarManager>,
+    limits: State<'_, Arc<TranscriptionLimits>>,
 ) -> Result<SaveConfigOutcome, String> {
     config::validate_config(&new_config)?;
     hotkeys::validate_no_duplicate_hotkeys(&new_config.hotkeys)?;
@@ -171,12 +170,15 @@ fn save_config(
     config::write_config(&new_config)?;
     let outcome = settings::diff_config_changes(&old_config, &new_config);
     let (model_name, language, initial_prompt) = sidecar_runtime_params(&new_config);
+    let min_duration = new_config.transcription.min_duration;
+    let max_duration = new_config.transcription.max_duration;
     {
         let mut guard = config
             .lock()
             .map_err(|_| "configuration state lock poisoned".to_string())?;
         *guard = new_config;
     }
+    limits.update(min_duration, max_duration);
     manager.update_runtime_config(model_name, language, initial_prompt);
     if let Err(err) = app.emit("config-updated", ()) {
         eprintln!("[whisperkey] failed to emit config-updated: {err}");
@@ -368,6 +370,9 @@ pub(crate) fn open_settings_view(app: &AppHandle) -> Result<(), String> {
 
 /// Stops any active recording, disables the cancel shortcut, and resets hotkey state.
 pub(crate) async fn stop_active_recording_if_needed(app: &AppHandle) -> Result<(), String> {
+    if let Some(timer) = app.try_state::<Arc<MaxDurationTimer>>() {
+        timer.disarm();
+    }
     let recorder = app
         .try_state::<Arc<Recorder>>()
         .ok_or_else(|| "recorder state unavailable".to_string())?;
@@ -445,16 +450,26 @@ async fn recording_start(
     manager: State<'_, SidecarManager>,
     recorder: State<'_, Arc<Recorder>>,
     gate: State<'_, Arc<UtteranceGate>>,
+    limits: State<'_, Arc<TranscriptionLimits>>,
+    timer: State<'_, Arc<MaxDurationTimer>>,
 ) -> Result<(), String> {
     let rec = Arc::clone(&recorder);
     let transcriber = manager.transcriber();
     let sink = manager.sink();
     let gate = Arc::clone(&gate);
-    tauri::async_runtime::spawn_blocking(move || {
-        recording::start_recording(rec.as_ref(), &transcriber, sink.as_ref(), &gate)
+    let epoch = tauri::async_runtime::spawn_blocking(move || {
+        recording::start_recording_with_mode_returning_epoch(
+            rec.as_ref(),
+            &transcriber,
+            sink.as_ref(),
+            &gate,
+            crate::state::RecordingMode::Ptt,
+        )
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    timer.arm(epoch, limits.max_duration_s());
+    Ok(())
 }
 
 /// Stops microphone capture and flushes any remaining speech chunk.
@@ -465,8 +480,13 @@ async fn recording_stop(
     recorder: State<'_, Arc<Recorder>>,
     hotkey_sm: State<'_, Arc<Mutex<HotkeyStateMachine>>>,
     cancel_ctrl: State<'_, CancelShortcutController>,
+    timer: State<'_, Arc<MaxDurationTimer>>,
 ) -> Result<(), String> {
+    timer.disarm();
     cancel_ctrl.disable(&app);
+    if !recorder.is_recording() {
+        return Ok(());
+    }
     let rec = Arc::clone(&recorder);
     let sink = manager.sink();
     let res = tauri::async_runtime::spawn_blocking(move || {
@@ -506,19 +526,34 @@ pub fn run() {
                     eprintln!("[whisperkey] failed to emit history-updated: {err}");
                 }
             }));
-            let injector_sounds = Arc::clone(&sounds);
-            let injector_history = Arc::clone(&history);
-            let injector = InjectionWorker::spawn_with_callbacks(
-                Arc::clone(&utterance_gate),
-                move |full_text| {
-                    injector_sounds.on_utterance_done();
-                    injector_history.enqueue_entry(full_text);
-                },
-            );
             let overlay = Arc::new(OverlayController::new(
                 app.handle().clone(),
                 app_config.overlay.clone(),
             ));
+            let injector_app = app.handle().clone();
+            let injector_overlay = Arc::clone(&overlay);
+            let injector_gate = Arc::clone(&utterance_gate);
+            let injector_sounds = Arc::clone(&sounds);
+            let injector_history = Arc::clone(&history);
+            let injector = InjectionWorker::spawn_with_outcomes(
+                Arc::clone(&utterance_gate),
+                move |outcome| {
+                    let final_event = TranscriptEvent {
+                        id: outcome.id,
+                        text: outcome.text.clone(),
+                        inference_ms: outcome.inference_ms,
+                        is_final: true,
+                    };
+                    injector_overlay.on_transcript(&final_event, &injector_gate);
+                    if let Err(err) = injector_app.emit("transcript", &final_event) {
+                        eprintln!("[whisperkey] failed to emit transcript: {err}");
+                    }
+                    if outcome.injected && !outcome.text.is_empty() {
+                        injector_sounds.on_utterance_done();
+                        injector_history.enqueue_entry(outcome.text);
+                    }
+                },
+            );
             let sink = Arc::new(TauriEventSink::new(
                 app.handle().clone(),
                 injector,
@@ -526,6 +561,20 @@ pub fn run() {
                 Arc::clone(&sounds),
                 Arc::clone(&overlay),
             ));
+
+            let transcription_limits = Arc::new(TranscriptionLimits::new(
+                app_config.transcription.min_duration,
+                app_config.transcription.max_duration,
+            ));
+            let timer_app = app.handle().clone();
+            let max_duration_timer = Arc::new(MaxDurationTimer::spawn(move |_epoch| {
+                let app = timer_app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = stop_active_recording_if_needed(&app).await {
+                        eprintln!("[whisperkey] max_duration auto-stop failed: {err}");
+                    }
+                });
+            }));
 
             let (model_name, language, initial_prompt) = sidecar_runtime_params(&app_config);
             let sidecar_config = SidecarConfig {
@@ -544,10 +593,12 @@ pub fn run() {
             let recorder = Arc::new(
                 Recorder::new(audio_config).map_err(|e| std::io::Error::other(e.to_string()))?,
             );
-            let _forwarder = recording::spawn_chunk_forwarder_with_gate(
+            let _forwarder = recording::spawn_chunk_forwarder_with_policy(
                 recorder.chunks(),
                 manager.transcriber(),
                 Arc::clone(&utterance_gate),
+                manager.sink(),
+                Arc::clone(&transcription_limits),
             );
             let _level_forwarder = recording::spawn_audio_level_forwarder(
                 recorder.audio_levels(),
@@ -565,6 +616,8 @@ pub fn run() {
                 manager.transcriber(),
                 manager.sink(),
                 Arc::clone(&utterance_gate),
+                Arc::clone(&transcription_limits),
+                Arc::clone(&max_duration_timer),
                 &startup_errors,
             );
             #[cfg(not(desktop))]
@@ -573,6 +626,8 @@ pub fn run() {
             let initial_status = manager.status();
 
             app.manage(Mutex::new(app_config));
+            app.manage(transcription_limits);
+            app.manage(max_duration_timer);
             app.manage(sounds);
             app.manage(overlay);
             app.manage(history);
