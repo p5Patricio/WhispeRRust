@@ -6,7 +6,7 @@ interface TranscriptCardProps {
 
 export function TranscriptCard({ transcript }: TranscriptCardProps) {
   return (
-    <section className="flex flex-1 min-h-0 flex-col rounded-xl border border-white/[0.08] bg-[#13161c] p-3.5">
+    <section className="flex flex-1 min-h-[84px] flex-col rounded-xl border border-white/[0.08] bg-[#13161c] p-3.5">
       <div className="mb-2.5 flex items-center justify-between border-b border-white/[0.06] pb-2">
         <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
           Last Transcript

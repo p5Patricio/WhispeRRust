@@ -69,6 +69,14 @@ fn main() {
             }
         } else if line.contains("\"type\":\"transcribe\"") {
             let id = extract_u64_field(&line, "id").unwrap_or(0);
+            if mode == "transcribe-error" {
+                let _ = writeln!(
+                    stdout,
+                    "{{\"type\":\"error\",\"id\":{id},\"message\":\"simulated transcribe failure\"}}"
+                );
+                let _ = stdout.flush();
+                continue;
+            }
             let is_final = extract_bool_field(&line, "is_final").unwrap_or(false);
             let _ = writeln!(
                 stdout,

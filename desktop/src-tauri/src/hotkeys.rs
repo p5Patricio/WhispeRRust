@@ -595,6 +595,7 @@ pub fn register_hotkeys(
     let worker_transcriber = transcriber.clone();
     let worker_cancel_ctrl = cancel_ctrl.clone();
     let worker_gate = Arc::clone(&gate);
+    let handler_sink = Arc::clone(&sink);
 
     thread::Builder::new()
         .name("wk-hotkey-worker".to_string())
@@ -613,7 +614,7 @@ pub fn register_hotkeys(
                                 if let Ok(mut guard) = worker_sm.lock() {
                                     guard.reset_active();
                                 }
-                                emit_hotkey_error(&worker_app, err);
+                                sink.emit_hotkey_error(HotkeyErrorEvent { message: err });
                             }
                         }
                     }
@@ -622,7 +623,7 @@ pub fn register_hotkeys(
                         if let Err(err) =
                             recording::stop_recording(recorder.as_ref(), sink.as_ref())
                         {
-                            emit_hotkey_error(&worker_app, err);
+                            sink.emit_hotkey_error(HotkeyErrorEvent { message: err });
                         }
                     }
                     HotkeyWork::Cancel => {
@@ -653,7 +654,7 @@ pub fn register_hotkeys(
     let handler_sm = Arc::clone(&sm);
     let handler_transcriber = transcriber;
     let plugin = Builder::new()
-        .with_handler(move |app_handle, shortcut, event| {
+        .with_handler(move |_app_handle, shortcut, event| {
             let hotkey_id = if matches_shortcut(ptt_shortcut, shortcut) {
                 HotkeyId::Ptt
             } else if matches_shortcut(toggle_shortcut, shortcut) {
@@ -691,10 +692,10 @@ pub fn register_hotkeys(
                     let _ = tx.send(HotkeyWork::ToggleModel);
                 }
                 HotkeyAction::Reject => {
-                    emit_hotkey_error(
-                        app_handle,
-                        "Cannot start recording: inference engine is not ready.".to_string(),
-                    );
+                    handler_sink.emit_hotkey_error(HotkeyErrorEvent {
+                        message: "Cannot start recording: inference engine is not ready."
+                            .to_string(),
+                    });
                 }
                 HotkeyAction::Ignore => {}
             }

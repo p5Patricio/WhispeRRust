@@ -29,6 +29,11 @@ export interface TranscriptEntry {
   receivedAt: string;
 }
 
+export interface HistoryEntry {
+  timestamp: string;
+  text: string;
+}
+
 export interface HotkeysConfig {
   ptt: string;
   toggle: string | string[];

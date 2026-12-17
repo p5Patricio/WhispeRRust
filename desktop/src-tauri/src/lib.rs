@@ -1,12 +1,14 @@
 //! Tauri desktop application entry point and IPC command handlers.
 
 pub mod config;
+pub mod history;
 pub mod hotkeys;
 pub mod injection;
 pub mod job;
 pub mod recording;
 pub mod resolver;
 pub mod sidecar;
+pub mod sounds;
 pub mod state;
 pub mod tray;
 
@@ -16,9 +18,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use wk_audio::{AudioConfig, Recorder};
 
 use crate::config::Config;
+use crate::history::{HistoryEntry, HistoryWorker};
 use crate::hotkeys::{CancelShortcutController, HotkeyStateMachine};
 use crate::injection::{InjectionWorker, UtteranceGate};
 use crate::sidecar::{EventSink, SidecarConfig, SidecarManager};
+use crate::sounds::SoundController;
 use crate::state::{EngineStatus, HotkeyErrorEvent, RecordingEvent, StartupErrors, TranscriptEvent};
 
 /// Event sink forwarding sidecar lifecycle events and stderr logs to the Tauri runtime.
@@ -26,20 +30,28 @@ pub struct TauriEventSink {
     app: AppHandle,
     injector: InjectionWorker,
     gate: Arc<UtteranceGate>,
+    sounds: Arc<SoundController>,
 }
 
 impl TauriEventSink {
-    pub fn new(app: AppHandle, injector: InjectionWorker, gate: Arc<UtteranceGate>) -> Self {
+    pub fn new(
+        app: AppHandle,
+        injector: InjectionWorker,
+        gate: Arc<UtteranceGate>,
+        sounds: Arc<SoundController>,
+    ) -> Self {
         Self {
             app,
             injector,
             gate,
+            sounds,
         }
     }
 }
 
 impl EventSink for TauriEventSink {
     fn emit_status(&self, status: EngineStatus) {
+        self.sounds.on_status(&status);
         #[cfg(desktop)]
         crate::tray::update_tray(&self.app, &status);
         if let Err(err) = self.app.emit("engine-status", status) {
@@ -58,21 +70,32 @@ impl EventSink for TauriEventSink {
     }
 
     fn emit_recording(&self, event: RecordingEvent) {
+        self.sounds.on_recording(event);
         if let Err(err) = self.app.emit("recording", event) {
             eprintln!("[whisperkey] failed to emit recording: {err}");
         }
     }
 
     fn emit_recording_cancelled(&self) {
+        self.sounds.on_recording_cancelled();
         if let Err(err) = self.app.emit("recording-cancelled", ()) {
             eprintln!("[whisperkey] failed to emit recording-cancelled: {err}");
         }
     }
 
     fn emit_hotkey_error(&self, event: HotkeyErrorEvent) {
+        self.sounds.on_hotkey_error();
         if let Err(err) = self.app.emit("hotkey-error", event) {
             eprintln!("[whisperkey] failed to emit hotkey-error: {err}");
         }
+    }
+
+    fn emit_transcription_error(&self, id: u64, message: String) {
+        if self.gate.is_cancelled(id) {
+            return;
+        }
+        eprintln!("[whisperkey] transcription error for chunk {id}: {message}");
+        self.sounds.on_transcription_error(id, &self.gate);
     }
 
     fn log_stderr(&self, line: &str) {
@@ -91,7 +114,7 @@ fn get_config(config: State<'_, Mutex<Config>>) -> Result<Config, String> {
 
 /// Validates and writes a new application configuration to disk.
 ///
-/// Hotkey changes saved this way apply on the next application start.
+/// Hotkey and notification sound changes saved this way apply on the next application start.
 #[tauri::command]
 fn save_config(new_config: Config, config: State<'_, Mutex<Config>>) -> Result<(), String> {
     config::validate_config(&new_config)?;
@@ -107,6 +130,27 @@ fn save_config(new_config: Config, config: State<'_, Mutex<Config>>) -> Result<(
 #[tauri::command]
 fn get_startup_errors(startup_errors: State<'_, StartupErrors>) -> Vec<String> {
     startup_errors.list()
+}
+
+/// Returns up to `limit` (default 100) persisted transcription history entries, newest first.
+#[tauri::command]
+async fn get_history(
+    limit: Option<usize>,
+    history: State<'_, Arc<HistoryWorker>>,
+) -> Result<Vec<HistoryEntry>, String> {
+    let worker = Arc::clone(&history);
+    tauri::async_runtime::spawn_blocking(move || worker.get_entries(limit))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Deletes the persisted transcription history file.
+#[tauri::command]
+async fn clear_history(history: State<'_, Arc<HistoryWorker>>) -> Result<(), String> {
+    let worker = Arc::clone(&history);
+    tauri::async_runtime::spawn_blocking(move || worker.clear())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Returns the current inference engine status.
@@ -267,11 +311,27 @@ pub fn run() {
         .setup(|app| {
             let app_config = config::load_config();
             let utterance_gate = Arc::new(UtteranceGate::new());
-            let injector = InjectionWorker::spawn_with_gate(Arc::clone(&utterance_gate));
+            let sounds = Arc::new(SoundController::new(app_config.audio.notification_sounds));
+            let app_for_history = app.handle().clone();
+            let history = Arc::new(HistoryWorker::spawn_default_with_on_change(move || {
+                if let Err(err) = app_for_history.emit("history-updated", ()) {
+                    eprintln!("[whisperkey] failed to emit history-updated: {err}");
+                }
+            }));
+            let injector_sounds = Arc::clone(&sounds);
+            let injector_history = Arc::clone(&history);
+            let injector = InjectionWorker::spawn_with_callbacks(
+                Arc::clone(&utterance_gate),
+                move |full_text| {
+                    injector_sounds.on_utterance_done();
+                    injector_history.enqueue_entry(full_text);
+                },
+            );
             let sink = Arc::new(TauriEventSink::new(
                 app.handle().clone(),
                 injector,
                 Arc::clone(&utterance_gate),
+                Arc::clone(&sounds),
             ));
 
             let sidecar_config = SidecarConfig {
@@ -316,6 +376,8 @@ pub fn run() {
             let initial_status = manager.status();
 
             app.manage(Mutex::new(app_config));
+            app.manage(sounds);
+            app.manage(history);
             app.manage(startup_errors);
             app.manage(utterance_gate);
             app.manage(cancel_ctrl);
@@ -357,6 +419,8 @@ pub fn run() {
             get_config,
             save_config,
             get_startup_errors,
+            get_history,
+            clear_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

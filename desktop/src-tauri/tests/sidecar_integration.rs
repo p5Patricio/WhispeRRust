@@ -11,6 +11,7 @@ use whisperkey_desktop_lib::state::{EngineStatus, RecordingEvent, TranscriptEven
 struct RecordedEvents {
     statuses: Vec<EngineStatus>,
     transcripts: Vec<TranscriptEvent>,
+    transcription_errors: Vec<(u64, String)>,
     stderr_lines: Vec<String>,
 }
 
@@ -71,6 +72,25 @@ impl RecordingSink {
         }
     }
 
+    fn wait_for_transcription_error(&self, timeout: Duration) -> (u64, String) {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.events.lock().unwrap();
+        loop {
+            if let Some(found) = guard.transcription_errors.last().cloned() {
+                return found;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "timed out waiting for transcription error; statuses={:?}, stderr={:?}",
+                    guard.statuses, guard.stderr_lines
+                );
+            }
+            let (next, _) = self.cv.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+        }
+    }
+
     fn statuses(&self) -> Vec<EngineStatus> {
         self.events.lock().unwrap().statuses.clone()
     }
@@ -90,6 +110,12 @@ impl EventSink for RecordingSink {
     }
 
     fn emit_recording(&self, _event: RecordingEvent) {}
+
+    fn emit_transcription_error(&self, id: u64, message: String) {
+        let mut guard = self.events.lock().unwrap();
+        guard.transcription_errors.push((id, message));
+        self.cv.notify_all();
+    }
 
     fn log_stderr(&self, line: &str) {
         let mut guard = self.events.lock().unwrap();
@@ -317,4 +343,23 @@ fn job_object_direct_drop_terminates_assigned_process() {
         "child did not exit promptly when JobObject dropped"
     );
     assert!(!is_process_alive(pid));
+}
+
+#[test]
+fn chunk_transcription_error_notifies_sink_and_keeps_engine_ready() {
+    let sink = RecordingSink::new();
+    let manager = SidecarManager::with_config(sink.clone(), test_config("transcribe-error"));
+
+    manager.engine_load().expect("engine_load should succeed");
+    sink.wait_for_status("ready", Duration::from_secs(5));
+
+    manager
+        .transcribe_chunk(99, &[0.1, -0.1, 0.2], 16_000, true)
+        .expect("transcribe_chunk should succeed");
+
+    let (err_id, err_msg) = sink.wait_for_transcription_error(Duration::from_secs(5));
+    assert_eq!(err_id, 99);
+    assert_eq!(err_msg, "simulated transcribe failure");
+    assert_eq!(manager.status().state, "ready");
+    assert!(manager.is_ready());
 }

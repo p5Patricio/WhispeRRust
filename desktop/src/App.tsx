@@ -1,10 +1,12 @@
 import { EngineStatusBadge } from "./components/EngineStatusBadge";
 import { GameModeToggle } from "./components/GameModeToggle";
+import { HistoryCard } from "./components/HistoryCard";
 import { HoldToTalkButton } from "./components/HoldToTalkButton";
 import { HotkeyHint } from "./components/HotkeyHint";
 import { RecordingIndicator } from "./components/RecordingIndicator";
 import { TranscriptCard } from "./components/TranscriptCard";
 import { useEngine } from "./hooks/useEngine";
+import { useHistory } from "./hooks/useHistory";
 import { useRecording } from "./hooks/useRecording";
 
 export function App() {
@@ -32,11 +34,19 @@ export function App() {
     onRecordingStart: beginNewUtterance,
   });
 
+  const {
+    entries: historyEntries,
+    isLoading: isHistoryLoading,
+    isClearing: isHistoryClearing,
+    historyError,
+    clearHistory,
+  } = useHistory();
+
   const canLoadEngine = (status === "stopped" || status === "error") && !gameMode;
   const activeError = error ?? recordingError;
 
   return (
-    <main className="flex h-screen flex-col gap-3 bg-[#0b0c0f] p-4 text-zinc-100 select-none">
+    <main className="flex h-screen flex-col gap-3 overflow-y-auto bg-[#0b0c0f] p-4 text-zinc-100 select-none">
       <header className="flex items-center justify-between gap-2 pb-1">
         <div className="flex items-center gap-2">
           <span className="h-2.5 w-2.5 rounded-sm bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.6)]" />
@@ -89,6 +99,14 @@ export function App() {
       ) : null}
 
       <TranscriptCard transcript={lastTranscript} />
+
+      <HistoryCard
+        entries={historyEntries}
+        isLoading={isHistoryLoading}
+        isClearing={isHistoryClearing}
+        error={historyError}
+        onClear={() => void clearHistory()}
+      />
     </main>
   );
 }

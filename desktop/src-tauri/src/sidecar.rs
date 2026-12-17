@@ -46,6 +46,7 @@ pub trait EventSink: Send + Sync + 'static {
     fn emit_recording(&self, event: RecordingEvent);
     fn emit_recording_cancelled(&self) {}
     fn emit_hotkey_error(&self, _event: HotkeyErrorEvent) {}
+    fn emit_transcription_error(&self, _id: u64, _message: String) {}
     fn log_stderr(&self, line: &str);
 }
 
@@ -466,19 +467,28 @@ impl SidecarManager {
                     });
                 }
                 Ok(Some(Response::Error { id, message })) => {
-                    let emit = {
+                    let (emit, chunk_err) = {
                         let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
                         if guard.generation != my_gen {
                             return;
                         }
-                        if guard.sm.on_protocol_error(id, message) == TransitionAction::EmitStatus {
-                            Some(guard.sm.status_payload())
+                        let is_ready_chunk_error =
+                            matches!(guard.sm.state(), EngineState::Ready) && id.is_some();
+                        if guard.sm.on_protocol_error(id, message.clone())
+                            == TransitionAction::EmitStatus
+                        {
+                            (Some(guard.sm.status_payload()), None)
+                        } else if is_ready_chunk_error {
+                            (None, id.map(|chunk_id| (chunk_id, message)))
                         } else {
-                            None
+                            (None, None)
                         }
                     };
                     if let Some(status) = emit {
                         inner.sink.emit_status(status);
+                    }
+                    if let Some((chunk_id, err_message)) = chunk_err {
+                        inner.sink.emit_transcription_error(chunk_id, err_message);
                     }
                 }
                 Ok(None) => break,

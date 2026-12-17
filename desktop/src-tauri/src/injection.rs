@@ -193,6 +193,53 @@ impl UtteranceJoiner {
     }
 }
 
+/// Runs the sequential text injection loop, dropping cancelled utterances via `gate`,
+/// and invoking `on_utterance_complete` with the joined trimmed text of each completed utterance.
+pub fn run_injection_loop_with_callbacks<F>(
+    rx: Receiver<TranscriptEvent>,
+    clipboard: &mut impl Clipboard,
+    paste_keys: &mut impl PasteKeys,
+    clock: &mut impl Clock,
+    gate: &UtteranceGate,
+    mut on_utterance_complete: F,
+) where
+    F: FnMut(String),
+{
+    let mut joiner = UtteranceJoiner::new();
+    let mut accumulated = String::new();
+    let mut last_epoch = 0u64;
+    while let Ok(event) = rx.recv() {
+        let epoch = event.id >> 32;
+        if gate.is_cancelled(event.id) {
+            if epoch == last_epoch {
+                joiner.reset();
+                accumulated.clear();
+            }
+            continue;
+        }
+        if epoch != last_epoch {
+            joiner.reset();
+            accumulated.clear();
+            last_epoch = epoch;
+        }
+        if let Some(segment) = joiner.next_segment(&event.text, event.is_final) {
+            match inject_segment(&segment, clipboard, paste_keys, clock) {
+                Ok(()) => accumulated.push_str(&segment),
+                Err(err) => {
+                    eprintln!("[whisperkey] failed to inject transcript {}: {err}", event.id);
+                }
+            }
+        }
+        if event.is_final {
+            let completed = std::mem::take(&mut accumulated);
+            let trimmed = completed.trim();
+            if !trimmed.is_empty() && !gate.is_cancelled(event.id) {
+                on_utterance_complete(trimmed.to_string());
+            }
+        }
+    }
+}
+
 /// Runs the sequential text injection loop, dropping cancelled utterances via `gate`.
 pub fn run_injection_loop_with_gate(
     rx: Receiver<TranscriptEvent>,
@@ -201,26 +248,7 @@ pub fn run_injection_loop_with_gate(
     clock: &mut impl Clock,
     gate: &UtteranceGate,
 ) {
-    let mut joiner = UtteranceJoiner::new();
-    let mut last_epoch = 0u64;
-    while let Ok(event) = rx.recv() {
-        let epoch = event.id >> 32;
-        if gate.is_cancelled(event.id) {
-            if epoch == last_epoch {
-                joiner.reset();
-            }
-            continue;
-        }
-        if epoch != last_epoch {
-            joiner.reset();
-            last_epoch = epoch;
-        }
-        if let Some(segment) = joiner.next_segment(&event.text, event.is_final) {
-            if let Err(err) = inject_segment(&segment, clipboard, paste_keys, clock) {
-                eprintln!("[whisperkey] failed to inject transcript {}: {err}", event.id);
-            }
-        }
-    }
+    run_injection_loop_with_callbacks(rx, clipboard, paste_keys, clock, gate, |_| {});
 }
 
 /// Runs the sequential text injection loop over a channel of [`TranscriptEvent`]s.
@@ -374,6 +402,15 @@ impl InjectionWorker {
 
     /// Spawns the `"wk-text-injector"` worker thread wired to a shared [`UtteranceGate`].
     pub fn spawn_with_gate(gate: Arc<UtteranceGate>) -> Self {
+        Self::spawn_with_callbacks(gate, |_| {})
+    }
+
+    /// Spawns the `"wk-text-injector"` worker thread wired to a shared [`UtteranceGate`]
+    /// and a completion callback invoked after each non-cancelled utterance finishes injection.
+    pub fn spawn_with_callbacks<F>(gate: Arc<UtteranceGate>, on_utterance_complete: F) -> Self
+    where
+        F: FnMut(String) + Send + 'static,
+    {
         let (tx, rx) = unbounded::<TranscriptEvent>();
         let handle = thread::Builder::new()
             .name("wk-text-injector".to_string())
@@ -384,7 +421,14 @@ impl InjectionWorker {
                 #[cfg(not(windows))]
                 let mut paste_keys = UnsupportedPasteKeys;
                 let mut clock = SystemClock::new();
-                run_injection_loop_with_gate(rx, &mut clipboard, &mut paste_keys, &mut clock, &gate);
+                run_injection_loop_with_callbacks(
+                    rx,
+                    &mut clipboard,
+                    &mut paste_keys,
+                    &mut clock,
+                    &gate,
+                    on_utterance_complete,
+                );
             })
             .expect("failed to spawn text injection worker thread");
 

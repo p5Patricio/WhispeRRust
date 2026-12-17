@@ -104,9 +104,14 @@ where
     Err((primary, fallback))
 }
 
+/// Resolves the current user's home directory from `USERPROFILE` (falling back to `HOME`, then `.`).
+pub fn default_home_dir() -> PathBuf {
+    home_dir_from_env(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"))
+}
+
 /// Resolves the Whisper model path from the current user's home directory.
 pub fn resolve_model_path() -> Result<PathBuf, (PathBuf, PathBuf)> {
-    let home = home_dir_from_env(std::env::var_os("USERPROFILE"), std::env::var_os("HOME"));
+    let home = default_home_dir();
     resolve_model_path_with(&home, |path| path.is_file())
 }
 
