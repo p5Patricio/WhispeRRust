@@ -1,5 +1,21 @@
 # Changelog
 
+## v2.0.0 — Unreleased — WhispeRRust, the Rust rewrite
+
+WhispeRRust replaces the Python app as the main product: a native Windows app
+written in Rust with Tauri 2, CUDA transcription through `whisper-rs` in a
+resident sidecar, and a new interface. The Python versions remain available on
+the `v1-python-fasterwhisper` and `v2-python-whispercpp` branches, with their
+installers in the v1.x releases.
+
+- The whole dictation is transcribed on release and pasted once; pauses no
+  longer cut the text. Long dictations are split at a real pause.
+- Quick or silent presses are discarded without running the model.
+- Game Mode frees all VRAM with one switch.
+- Settings live in the main sidebar; history has search and day groups.
+- The Python config is imported once and downloaded models are reused.
+- Requires an NVIDIA GPU with CUDA for now; CPU-only support is planned.
+
 ## v1.4.3 — The indicator sits on the taskbar again
 
 ### Fixed

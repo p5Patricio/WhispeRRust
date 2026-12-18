@@ -1,73 +1,63 @@
-# WhisperKey — Agent Guidelines & Project Architecture
+# WhispeRRust — Agent Guidelines & Project Architecture
 
 Este documento define la arquitectura, normas y directrices operativas que **todo agente de IA** debe leer y respetar antes de interactuar o modificar este repositorio.
 
 ---
 
-## 1. Reglas Generales y Package Managers
+## 1. Reglas generales
 
-- **Gestor de Paquetes Web (ESTRICTO):** Para cualquier desarrollo frontend, web o herramientas de Node.js/TypeScript, **SOLO USAR PNPM (`pnpm`)**. Queda terminantemente prohibido el uso de `npm` o `yarn`.
+- **Producto principal:** WhispeRRust (escrito así, con esa capitalización), app nativa de Windows en Rust + Tauri 2. Las versiones Python (WhisperKey) viven solo en las ramas `v1-python-fasterwhisper` y `v2-python-whispercpp`; no se agrega código Python a `main`.
+- **Gestor de paquetes web (ESTRICTO):** para todo lo de Node/TypeScript (`desktop/`, `web/`) usar **solo `pnpm`**. Prohibido `npm` y `yarn`.
 - **Commits y Git:**
-  - Usar **Conventional Commits** exclusivamente (`feat:`, `fix:`, `refactor:`, `test:`, `chore:`, `docs:`).
-  - **NUNCA** agregar atribuciones de IA como `Co-Authored-By: ...` o firmas automáticas en los commits.
-- **Skills del Proyecto:**
-  - Se gestionan mediante `npx autoskills`. Las skills activas residen en `.agents/skills/` y se bloquean en `skills-lock.json`.
-- **Suite de Pruebas (Python):**
-  - Se ejecutan con `.venv\Scripts\pytest tests/` (o `pytest tests/`).
-  - Todo cambio en el código fuente debe mantener el 100% de los tests pasando sin regresiones (216+ tests).
+  - Solo **Conventional Commits** (`feat:`, `fix:`, `refactor:`, `test:`, `chore:`, `docs:`).
+  - **NUNCA** agregar atribuciones de IA (`Co-Authored-By: ...` o firmas automáticas).
+- **Skills del proyecto:** se gestionan con `npx autoskills`; viven en `.agents/skills/` y se bloquean en `skills-lock.json`.
+- **Tests:** desde `desktop/`, `cargo test --workspace` y `pnpm build` deben pasar sin regresiones. El test de GPU está marcado `#[ignore]` y se corre a mano en una máquina con CUDA.
+- **Artefactos en inglés:** código, identificadores, comentarios y textos de UI van en inglés. La landing (`web/`) y este README están en español.
 
 ---
 
-## 2. Visión General del Proyecto y Arquitectura
+## 2. Arquitectura
 
-**WhisperKey** es una herramienta de escritorio multiplataforma (Windows / Linux / macOS) para dictado por voz 100% local, offline y bilingüe (español/inglés con optimización para Spanglish técnico), construida sobre OpenAI Whisper y `whisper.cpp`.
+**WhispeRRust** es dictado por voz 100% local y offline para Windows, bilingüe español/inglés (optimizado para Spanglish técnico), sobre Whisper (`whisper.cpp` vía `whisper-rs`, con CUDA).
 
-### Componentes Clave:
+### Componentes clave
 
-1. **Motor C++ Residente (`whisperkey/engine.py`):**
-   - No carga el modelo en cada pulsación. Mantiene un subproceso local `whisper-server.exe` escuchando en loopback (`127.0.0.1`) en un puerto efímero asignado dinámicamente.
-   - En Windows, el subproceso está asignado a un **Win32 Job Object** con `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` para garantizar que si el proceso padre finaliza o crashea, el kernel de Windows mata inmediatamente a `whisper-server.exe` liberando RAM/VRAM.
-2. **Captura y Streaming de Audio (`whisperkey/audio.py`):**
-   - Utiliza `sounddevice` (PortAudio) con callback no bloqueante `O(1)` y cola acotada (`drop-oldest`).
-   - Detección de silencios por RMS (`_SILENCE_RMS_THRESHOLD`) y corte de seguridad para grabaciones continuas prolongadas (`max_duration`).
-3. **Escucha Global de Teclado (`whisperkey/hotkeys.py`):**
-   - Listener de bajo nivel con `pynput` para Push-to-Talk (`F9`), Toggle (`F10`) y carga/descarga manual de modelo en caliente.
-4. **Inyección de Texto (`whisperkey/injection.py`):**
-   - Simula atajo nativo (`Ctrl+V` en Windows/Linux, `Cmd+V` en macOS) vía portapapeles con guardado y restauración segura del contenido previo.
-5. **Capa de Abstracción de Plataforma (`whisperkey/platform/`):**
-   - `BasePlatform`, `WindowsPlatform`, `LinuxPlatform`, `MacPlatform`.
-   - Implementa **Single Instance Mutex** (`CreateMutexW` con prefijo `Local\`) para evitar ejecución concurrente de múltiples instancias.
-6. **Configuración y Migración (`whisperkey/config.py`):**
-   - Archivo `config.toml` almacenado canónicamente en `%APPDATA%/WhisperKey/config.toml` (modo compilado) o en la raíz del proyecto (desarrollo).
-   - Fusionado profundo (`_deep_merge`) para preservar secciones completas (`[transcription]`, `[app]`, `[overlay]`).
-7. **Actualizaciones Automáticas (`whisperkey/updater.py`):**
-   - Consulta `https://api.github.com/repos/p5Patricio/WhisperKey/releases/latest`.
-   - Soporta descarga e instalación silenciosa automática (`WhisperKey-Setup.exe /SILENT /CLOSEAPPLICATIONS`) con verificación de hash SHA256 y fallback a descarga manual.
+1. **Sidecar de inferencia (`desktop/crates/wk-inference`):** proceso aparte que carga el modelo con `whisper-rs` (feature `cuda`) y habla NDJSON por stdin/stdout. La app lo lanza dentro de un **Win32 Job Object** (`src-tauri/src/job.rs`) con `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: si la app termina o crashea, Windows mata el sidecar y libera la VRAM. El Modo Juego detiene el sidecar.
+2. **Protocolo (`desktop/crates/wk-protocol`):** tipos de los mensajes NDJSON compartidos por la app y el sidecar.
+3. **Audio (`desktop/crates/wk-audio`):** captura con `cpal`, resampleo a 16 kHz, RMS para el VAD y `AudioChunker`. Un dictado se acumula entero y se transcribe al soltar; solo se parte después de 25 s, en el punto más silencioso de los últimos 6 s (corte duro a 30 s). Los dictados cortos o en silencio se descartan con un transcript final vacío.
+4. **App Tauri (`desktop/src-tauri/src`):**
+   - `state.rs`, `sidecar.rs`: ciclo de vida del motor (stopped, downloading, loading, ready, error) con reinicio ante crash.
+   - `hotkeys.rs`, `recording.rs`: atajos globales (push-to-talk F9, manos libres F10, cancelar Esc solo mientras graba), épocas de grabación y cancelación.
+   - `injection.rs`, `text_clean.rs`: limpieza de marcadores de no-voz y pegado con `arboard` + `SendInput` (`Ctrl+V`), restaurando el portapapeles.
+   - `config.rs`, `settings.rs`: `%APPDATA%\WhispeRRust\config.toml`, con importación única de `%APPDATA%\WhisperKey\config.toml` (versión Python) y escritura atómica.
+   - `models.rs`, `resolver.rs`: selección automática por VRAM (`nvidia-smi`) y descarga desde Hugging Face a `~/.whisperkey/models` (compartida con la versión Python).
+   - `tray.rs`, `overlay.rs`, `sounds.rs`, `history.rs`, `autostart.rs`: bandeja, píldora flotante sin foco, sonidos, historial `~/.whisperkey/history.jsonl` y `HKCU\...\Run` (valor `WhispeRRust`).
+5. **UI (`desktop/src`):** React + TypeScript + Tailwind v4. Dos entradas de Vite: la ventana principal (`index.html`) y el overlay (`overlay.html`).
 
 ---
 
-## 3. Estructura de Directorios
+## 3. Estructura de directorios
 
 ```
 WhisperKey/
-├── .agents/               # Skills del agente instaladas via autoskills
-├── assets/                # Logos, iconos (.ico, .icns, .png) y binarios empaquetados
-├── docs/                  # Landing page pública desplegada en GitHub Pages
-├── installer/             # Scripts de compilación de Inno Setup (whisperkey.iss, build.bat)
-├── tests/                 # Suite completa de tests unitarios e integración (pytest)
-├── tools/                 # Scripts de utilidad (tools/build.py para PyInstaller)
-├── web/                   # Aplicación web / Landing page (gestionada con PNPM)
-├── whisperkey/            # Código fuente principal de la aplicación en Python
-├── WhisperKey.spec        # Especificación de PyInstaller
-├── pyproject.toml         # Configuración del entorno y herramientas
-├── requirements.txt       # Dependencias de Python
-└── AGENTS.md              # Este archivo de directrices
+├── .agents/        Skills del agente instaladas vía autoskills
+├── desktop/        WhispeRRust: app Tauri, crates de Rust y UI
+│   ├── crates/     wk-protocol, wk-audio, wk-inference
+│   ├── src/        UI React (ventana principal y overlay)
+│   ├── src-tauri/  App Tauri (Rust), íconos y configuración del bundle
+│   └── scripts/    stage-sidecar.mjs (sidecar + DLL de CUDA), generate_icons.py
+├── docs/           Landing compilada (GitHub Pages). No se edita a mano
+├── web/            Código de la landing (Vite + React, pnpm); compila a docs/
+├── odd/            Documentos de features (specs, tareas y bitácora)
+├── CHANGELOG.md
+└── AGENTS.md       Este archivo
 ```
 
 ---
 
-## 4. Distribución y Empaquetado
+## 4. Distribución y empaquetado
 
-- **PyInstaller:** `python tools/build.py` empaqueta el runtime de Python y el motor ligero de CPU en `dist/WhisperKey/`.
-- **Instalador Inno Setup:** `installer/build.bat` compila `dist/WhisperKey-Setup.exe` (~28 MB) con desinstalador nativo en Windows y soporte para inicio automático.
-- **GitHub Pages:** La web en `docs/` se despliega automáticamente desde la rama `main` en `https://p5patricio.github.io/WhisperKey/`.
+- **Instalador:** `cd desktop && pnpm tauri build` genera el instalador NSIS en `desktop/target/release/bundle/nsis/` (~470 MB, incluye `cudart64_12.dll`, `cublas64_12.dll` y `cublasLt64_12.dll`). Requiere Rust estable MSVC, CUDA 12.x (`CUDA_PATH`), Node y pnpm.
+- **Releases:** se publican en este mismo repo (`p5Patricio/WhisperKey`) como release "latest" con tags `v2.x`. Las versiones Python quedan en los releases `v1.x`. El updater de la versión Python ofrece el último release; tenelo en cuenta al publicar.
+- **Landing:** `pnpm --dir web build` regenera `docs/`, que GitHub Pages sirve desde `main`.

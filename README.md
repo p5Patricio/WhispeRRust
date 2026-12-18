@@ -1,253 +1,100 @@
 <p align="center">
-  <img src="assets/logo.png" alt="WhisperKey Logo" width="150">
+  <img src="desktop/src/assets/logo.svg" alt="WhispeRRust" width="120">
 </p>
 
-# WhisperKey
+# WhispeRRust
 
-Dictado por voz local, sin nube, bilingüe español/inglés. Apretás una tecla, hablás, y el texto aparece donde estés escribiendo. Corre un motor de Whisper en C++ (whisper.cpp) directamente en tu CPU — con soporte opcional de GPU NVIDIA — así que tu voz nunca sale de tu computadora.
+Dictado por voz 100% local para Windows, escrito en Rust. Mantenés una tecla, hablás, soltás, y el texto aparece donde está tu cursor. Whisper corre en tu propia GPU: tu voz nunca sale de tu equipo.
 
-![Python](https://img.shields.io/badge/python-3.12+-blue)
-![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
+![Rust](https://img.shields.io/badge/rust-stable-orange)
+![Tauri](https://img.shields.io/badge/tauri-2-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Status](https://img.shields.io/badge/status-Fase%204%20%E2%9C%85-brightgreen)
 ![GitHub release](https://img.shields.io/github/v/release/p5Patricio/WhisperKey)
 
 ---
 
-## 🎯 Para quién es esto
+## Qué hace
 
-- **Programadores** que dictan código, commits, documentación
-- **Escritores** que quieren fluidez sin interrupciones
-- **Gamers** que necesitan dictar en chat mientras juegan
-- **Profesionales bilingües** que hablan Spanglish técnico
-- **Cualquiera** que valore la privacidad y no quiera mandar su voz a la nube
+- **Dictado en cualquier app.** Editores, navegadores, chats, documentos, terminales y juegos con chat. El texto se pega con el portapapeles y `Ctrl+V`, y tu portapapeles anterior se restaura.
+- **Una transcripción por dictado.** Todo lo que dijiste se transcribe al soltar la tecla y se pega una sola vez. Las pausas para pensar no cortan el texto. Los dictados de más de 25 s se parten en una pausa real y se unen al final.
+- **Bilingüe.** Español, inglés y Spanglish técnico, con detección automática de idioma y un prompt inicial opcional para nombres y términos.
+- **Toques en falso descartados.** Un toque corto o sin voz no llama al modelo y no pega nada.
+- **Modo Juego.** Un interruptor libera toda la VRAM deteniendo el proceso del modelo. Al apagarlo, el modelo se vuelve a cargar.
+- **Indicador flotante** (Listening, Recording, Transcribing, Cancelled, Error) que nunca roba el foco.
+- **Historial** con búsqueda, agrupado por día y con copia en un clic.
+- **Bandeja del sistema**, inicio con Windows y sonidos de aviso, todo opcional.
 
----
+## Instalación
 
-## ⚡ Cómo funciona
+**Requisitos:** Windows 10 u 11 de 64 bits y una GPU NVIDIA con CUDA. El soporte solo-CPU está planeado; mientras tanto, mirá [Versiones anteriores](#versiones-anteriores-python).
 
-1. **Apretás F9** (o la tecla que configures) y hablás
-2. **Soltás F9** y WhisperKey transcribe tu voz a texto con Whisper
-3. **El texto aparece** automáticamente donde estés escribiendo — Notion, VS Code, WhatsApp, el juego que sea
+1. Descargá `WhispeRRust_<versión>_x64-setup.exe` desde el [último release](https://github.com/p5Patricio/WhisperKey/releases/latest). Pesa unos 470 MB porque incluye las librerías de CUDA.
+2. Ejecutalo.
+3. En el primer arranque, WhispeRRust elige el modelo según tu VRAM y lo descarga de Hugging Face a `~/.whisperkey/models`.
 
-No copiar y pegar. No cambiar de ventana. Apretás, hablás, soltás, y listo.
+¿Venís de la versión Python? WhispeRRust importa una sola vez tu `%APPDATA%\WhisperKey\config.toml` y reutiliza los modelos que ya descargaste. Desinstalá la versión Python para que las dos apps no compitan por las mismas teclas.
 
----
+## Uso
 
-## 🖥️ Dónde lo podés usar
+| Acción | Tecla por defecto | Qué hace |
+|---|---|---|
+| Push-to-talk | Mantener **F9** | Graba mientras la mantenés y transcribe al soltar |
+| Manos libres | **F10** | Empieza a grabar; otra pulsación transcribe |
+| Cancelar | **Esc** | Descarta el dictado en curso (solo mientras graba) |
 
-WhisperKey funciona con **cualquier aplicación de escritorio**:
+Todas las teclas se cambian en **Hotkeys**. La configuración vive en la barra lateral de la app (Model, Audio, Hotkeys, Overlay, System) y se guarda en `%APPDATA%\WhispeRRust\config.toml`.
 
-| Tipo | Apps compatibles |
-|------|-----------------|
-| **Editores de código** | VS Code, IntelliJ, Vim, Neovim |
-| **Notas** | Notion, Obsidian, Evernote, OneNote |
-| **Mensajería** | WhatsApp Web, Telegram, Slack, Discord |
-| **Documentos** | Word, Google Docs, LibreOffice |
-| **Juegos** | Cualquier juego con chat (el overlay muestra si está grabando) |
-| **Navegadores** | Chrome, Firefox, Edge (formularios, emails, etc.) |
-| **Terminales** | PowerShell, Terminal, CMD, WSL |
+### Modelos
 
-> ⚠️ Algunas apps que corren como Administrador (elevadas) pueden bloquear la inyección de texto. Si no funciona en una app específica, probá primero en Notepad para confirmar.
+`auto` elige por VRAM: menos de 4 GB `tiny`, de 4 a 6 `base`, de 6 a 10 `small`, de 10 a 16 `medium` y 16 o más `large-v3`. También podés elegir `large-v1`, `large-v2` o `large-v3-turbo`. Los modelos se descargan bajo demanda.
 
----
+## Arquitectura
 
-## 🚀 Instalación
+```
+desktop/
+├── src/                 UI en React + TypeScript (ventana principal y overlay)
+├── src-tauri/           App Tauri 2: estado, hotkeys, grabación, inyección, bandeja, config, historial
+└── crates/
+    ├── wk-protocol/     Mensajes NDJSON entre la app y el proceso de inferencia
+    ├── wk-audio/        Captura con cpal, VAD por RMS y segmentación del dictado
+    └── wk-inference/    Sidecar con whisper-rs (CUDA) que transcribe
+```
 
-WhisperKey utiliza el motor nativo de C++ **Whisper.cpp**, lo que proporciona importantes ventajas de distribución:
-* **Súper ligero**: El instalador pesa **~28 MB** — nada que ver con los +3 GB que pedía la versión anterior basada en PyTorch.
-* **Binarios precompilados**: El instalador descarga los archivos binarios (`whisper-server.exe`, `ggml.dll`) y el modelo de forma transparente.
-* **Tolerancia a fallos**: Si el binario de GPU CUDA falla o carece de DLLs en tu equipo, la aplicación cambia y descarga automáticamente la versión CPU (AVX2) de respaldo para continuar transcribiendo sin interrupciones.
+- **Sidecar residente.** El modelo vive en un proceso aparte (`wk-inference`) que habla NDJSON por stdin/stdout. Está dentro de un Win32 Job Object, así que si la app se cierra o crashea, Windows lo mata y libera la VRAM.
+- **Audio.** `cpal` captura, se resamplea a 16 kHz y se acumula todo el dictado. Solo los dictados largos se parten, en el punto más silencioso de los últimos segundos.
+- **Inyección.** `arboard` + `SendInput` (`Ctrl+V`), restaurando el portapapeles anterior.
 
-**Requisitos**: Windows 10/11 64-bit (GPU NVIDIA opcional).
+## Compilar desde el código
 
-### Para usuarios
-
-1. Descargá `WhisperKey-Setup.exe` desde la [página de Releases](https://github.com/p5Patricio/WhisperKey/releases) del proyecto.
-2. Ejecutalo — es un instalador de Windows (Inno Setup), no requiere Python ni pasos manuales.
-3. En el primer arranque, el wizard de onboarding detecta tu hardware (CPU/GPU), prueba el micrófono y te deja configurar el hotkey.
-
-### Para desarrolladores
-
-Si querés compilarlo vos mismo:
+Requisitos: Rust estable (toolchain MSVC), CUDA 12.x (`CUDA_PATH` apuntando a la instalación), Node.js y pnpm.
 
 ```powershell
 git clone https://github.com/p5Patricio/WhisperKey.git
-cd WhisperKey
-installer\build.bat
+cd WhisperKey\desktop
+pnpm install
+pnpm tauri build
 ```
 
-Esto corre PyInstaller + Inno Setup y genera `dist\WhisperKey-Setup.exe`.
+El instalador queda en `desktop\target\release\bundle\nsis\`. `pnpm tauri build` compila el sidecar y copia las DLL de CUDA (`pnpm stage:sidecar`).
 
-### Requisitos de hardware por modelo (Formatos GGML)
+Tests:
 
-| Modelo | Tamaño del Archivo | RAM Mínima | CPU/GPU Recomendado | Calidad |
-|--------|---------------------|------------|---------------------|---------|
-| `tiny` | ~75 MB | ~512 MB | CPU (AVX2) o GPU | Básica |
-| `base` | ~140 MB | ~1 GB | CPU (AVX2) o GPU | Buena (Recomendado por defecto) |
-| `small` | ~460 MB | ~2 GB | CPU fuerte o GPU | Muy buena |
-| `medium`| ~1.5 GB | ~4 GB | GPU dedicada | Excelente |
-| `large-v3`| ~2.9 GB | ~8 GB | GPU dedicada (VRAM alta) | La mejor |
-
----
-
-## ⌨️ Cómo usar
-
-### Primer uso
-
-La primera vez que ejecutás WhisperKey aparece un **wizard de bienvenida** que te guía por:
-
-1. **Bienvenida** — presentación rápida
-2. **Hardware** — detecta tu GPU y RAM, sugiere modelo óptimo
-3. **Micrófono** — test de grabación de 3 segundos para verificar que funciona
-4. **Hotkeys** — capturás la tecla que querés usar (por defecto F9)
-5. **Inicio automático** — elegís si querés que inicie con Windows
-6. **Tutorial** — resumen de cómo usarlo
-
-### Uso diario
-
-| Acción | Tecla | Qué hace |
-|--------|-------|----------|
-| **Push-to-Talk** | Mantené presionada **F9** | Grabás mientras la mantenés presionada, soltás para transcribir |
-| **Toggle** | Apretá **F10** | Empezás a grabar, apretás de nuevo para transcribir |
-| **Cargar modelo** | Click derecho en tray → "Cargar modelo" | Carga Whisper en memoria (toma ~10 segundos) |
-| **Descargar modelo** | Click derecho en tray → "Descargar modelo" | Libera VRAM para jugar o renderizar |
-| **Configuración** | Click derecho en tray → "Configuración" | Abrís la ventana de settings |
-| **Salir** | Click derecho en tray → "Salir" | Cierra todo graceful |
-
-### Icono de bandeja (estados)
-
-| Color | Significado |
-|-------|-------------|
-| 🔘 **Gris** | Sin modelo cargado — hacé clic derecho → "Cargar modelo" |
-| 🟡 **Amarillo** | Cargando modelo — esperá unos segundos |
-| 🟢 **Verde** | Listo para dictar — apretá F9 y hablá |
-
-### Overlay visual
-
-Cuando grabás, aparece un indicador flotante en la esquina que elegiste (por defecto abajo a la derecha) para que sepas que está escuchando, incluso en juegos a pantalla completa.
-
----
-
-## ⚙️ Configuración
-
-Hacé clic derecho en el ícono de bandeja → **Configuración**. Se abre una ventana con pestañas:
-
-- **Modelo** — qué modelo Whisper usar, dispositivo (CUDA/CPU), tipo de cómputo
-- **Audio** — sample rate, canales, tamaño de cola
-- **Hotkeys** — configurá las teclas PTT, Toggle y Cargar modelo (con captura en vivo)
-- **Overlay** — activar/desactivar, posición, opacidad, tamaño de fuente
-- **Historial** — lista de transcripciones previas con timestamp, copiar al clipboard, limpiar
-- **Sistema** — activar/desactivar inicio automático con Windows/Linux/macOS
-
-Los cambios se aplican al reiniciar WhisperKey.
-
----
-
-## 🔒 Privacidad
-
-- **100% offline** — ningún audio, metadato ni texto sale de tu máquina
-- **Sin cuentas** — no necesitás login, API key ni suscripción
-- **Sin nube** — Whisper corre localmente en tu CPU o GPU, nunca en un servidor
-- **Código abierto (MIT)** — podés auditar cada línea
-
----
-
-## ⚡ Comparativa
-
-| Característica | WhisperKey | Otter.ai | Whisper Desktop | Windows Voice Typing |
-|---------------|------------|----------|-----------------|---------------------|
-| **100% offline** | ✅ | ❌ | ✅ | ❌ |
-| **Spanglish técnico** | ✅ | ⚠️ | ✅ | ❌ |
-| **Inyección automática** | ✅ | ❌ | ❌ | ❌ |
-| **Overlay visual** | ✅ | ❌ | ❌ | ❌ |
-| **Gestión de VRAM** | ✅ | N/A | ❌ | N/A |
-| **Historial de dictados** | ✅ | ✅ | ❌ | ❌ |
-| **Inicio automático** | ✅ | ❌ | ❌ | ✅ |
-| **Código abierto** | ✅ | ❌ | ✅ | ❌ |
-| **Sin suscripción** | ✅ | ❌ | ✅ | ✅ |
-| **Cross-platform** | ✅ | ✅ | ❌ | ❌ |
-
----
-
-## 🛠️ Troubleshooting
-
-**El modelo no carga / error de CUDA**
-Verificá que tenés drivers NVIDIA actualizados (`nvidia-smi` en terminal). Si el problema persiste, cambiá `device = "cpu"` en Configuración.
-
-**No graba cuando presiono la tecla**
-Esperá a que el ícono de bandeja esté 🟢 verde. El modelo tarda ~10 segundos en cargar al arrancar.
-
-**El texto no se pega en la aplicación**
-Algunas apps elevadas (admin) bloquean la simulación de teclado. Probá en Notepad primero.
-
-**El overlay no aparece**
-Verificá que esté habilitado en Configuración → Overlay. No funciona sobre juegos en fullscreen exclusivo de DirectX.
-
-**WhisperKey no aparece en la bandeja**
-Si ejecutaste con `python.exe` en vez de `pythonw.exe`, la terminal se cierra y mata el proceso. Usá `pythonw.exe` o hacé doble clic en `lanzador.vbs`.
-
----
-
-## 🏗️ Arquitectura (para developers)
-
-```
-whisperkey/
-├── __main__.py      # composition root — init, threading y graceful shutdown
-├── state.py         # AppState thread-safe compartido entre threads
-├── config.py        # carga, validación y detección de hardware
-├── audio.py         # stream de micrófono (PortAudio via sounddevice)
-├── hotkeys.py       # listener de teclado (pynput)
-├── transcription.py # modelo Whisper.cpp (whisper-server.exe), VAD y worker de transcripción
-├── injection.py     # clipboard + Ctrl+V con preservación de contenido
-├── overlay.py       # indicador visual (tkinter, siempre encima)
-├── tray.py          # ícono en system tray (pystray) con menú condicional
-├── history.py       # persistencia de transcripciones en JSONL
-├── sounds.py        # feedback auditivo (winsound)
-├── errors.py        # jerarquía de excepciones propias
-├── splash.py        # splash screen de carga (customtkinter)
-├── settings_gui.py  # ventana de configuración con 6 tabs
-├── onboarding.py    # wizard de primer uso de 6 pasos
-├── platform/        # abstracción cross-platform (Windows/Linux/macOS)
-│   ├── base.py
-│   ├── windows.py
-│   ├── linux.py
-│   └── macos.py
-└── updater.py       # verificación de actualizaciones desde GitHub
+```powershell
+cd desktop
+cargo test --workspace
+pnpm build
 ```
 
-**Modelo de threads**
+## Versiones anteriores (Python)
 
-| Thread | Qué hace |
-|--------|----------|
-| Main | Coordina shutdown, corre system tray y mainloop de tkinter |
-| pynput | Escucha teclado, actualiza `AppState` vía getters/setters atómicos |
-| PortAudio | Captura audio, encola chunks en `audio_queue` (bounded) |
-| transcription_worker | Espera sentinel, transcribe con VAD, inyecta, guarda historial |
-| overlay | Corre `tk.mainloop()`, recibe updates vía `root.after()` |
-| loader | Carga el modelo al arrancar (daemon) |
-| tray | Ejecuta `pystray.Icon.run()` en daemon thread + polling de estado |
+WhispeRRust reemplaza a WhisperKey, la versión original en Python. Las versiones Python siguen disponibles como opciones secundarias, por ejemplo para equipos sin GPU NVIDIA:
 
----
+| Versión | Motor | Código |
+|---|---|---|
+| WhisperKey v2 (Python + binarios C++ de whisper.cpp, CPU o GPU) | whisper.cpp | rama [`v2-python-whispercpp`](https://github.com/p5Patricio/WhisperKey/tree/v2-python-whispercpp), instaladores en los [releases v1.x](https://github.com/p5Patricio/WhisperKey/releases) |
+| WhisperKey v1 (Python + faster-whisper) | faster-whisper | rama [`v1-python-fasterwhisper`](https://github.com/p5Patricio/WhisperKey/tree/v1-python-fasterwhisper) |
 
-## 📋 Roadmap
+## Licencia
 
-- **Fase 1** ✅ — Reliability & Thread Safety
-- **Fase 2** ✅ — Cross-platform (Windows / Linux / macOS)
-- **Fase 3** ✅ — GUI Installer + Branding profesional + Historial + Autostart
-- **Fase 4** ✅ — Motor C++ nativo (whisper.cpp/GGML) + Instalador profesional (Inno Setup) + Auto-updater
-
----
-
-## 🤝 Contribuir
-
-Este proyecto usa [Conventional Commits](https://www.conventionalcommits.org/):
-
-```
-feat: descripción de la nueva funcionalidad
-fix: descripción del bug corregido
-refactor: cambio de código sin nuevo comportamiento
-chore: limpieza, dependencias, config
-```
-
-`config.toml` está en `.gitignore` — se genera con defaults si no existe.
+MIT.
