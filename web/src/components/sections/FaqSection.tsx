@@ -5,20 +5,28 @@ import './FaqSection.css';
 
 const QUESTIONS = [
   {
-    q: '¿Necesito una placa de video potente?',
-    a: 'No. WhisperKey trae un motor optimizado para CPU con instrucciones AVX y AVX2. Si tienes una NVIDIA GTX o RTX, descarga sola el runtime CUDA y acelera la transcripción.',
+    q: '¿Necesito una GPU NVIDIA para usar WhispeRRust?',
+    a: 'Sí. Esta versión requiere una GPU NVIDIA con CUDA; el soporte solo CPU está planificado y todavía no está disponible. Si tu equipo no tiene GPU NVIDIA, revisa las opciones secundarias más abajo.',
   },
   {
-    q: '¿Qué modelos de Whisper puedo usar?',
-    a: 'Los cinco oficiales en formato GGML: tiny, base, small, medium y large-v3. Se cambian desde Configuración, sin reinstalar nada. Para Spanglish, small o superior.',
+    q: '¿Por qué el instalador pesa alrededor de 470 MB?',
+    a: 'Porque el instalador NSIS empaqueta las librerías del runtime CUDA necesarias para ejecutar whisper-rs en tu GPU sin instalar dependencias aparte. Los modelos se descargan bajo demanda desde Hugging Face.',
   },
   {
-    q: '¿Puedo cambiar las teclas?',
-    a: 'Sí. Push-to-Talk, Toggle y la de cancelar se reasignan desde Configuración, capturando en vivo la combinación que prefieras.',
+    q: '¿Qué modelos puedo usar y dónde se guardan?',
+    a: 'En modo automático elige según tu VRAM entre tiny, base, small, medium y large-v3. También tienes large-v3-turbo y large-v1/v2 desde la sección Model de la barra lateral. Todos se guardan en ~/.whisperkey/models.',
   },
   {
-    q: '¿Cómo se actualiza?',
-    a: 'Sola. Cuando hay una versión nueva te avisa, verifica el instalador contra su hash y actualiza con un clic. Tus ajustes y modelos quedan donde están.',
+    q: '¿Las pausas para pensar cortan el dictado?',
+    a: 'No. Todo el dictado se transcribe al soltar la tecla y se pega una sola vez. Si superas los 25 segundos, divide en una pausa real y une el resultado. Las pulsaciones muy cortas o silenciosas se descartan sin ejecutar el modelo.',
+  },
+  {
+    q: '¿Cómo libero la VRAM cuando voy a jugar o usar otra app pesada?',
+    a: 'Activa Game Mode con un interruptor en la barra lateral: detiene el proceso del modelo y libera toda la VRAM. Al desactivarlo, el modelo vuelve a cargarse.',
+  },
+  {
+    q: '¿Se conservan mis ajustes y modelos si ya usaba una versión anterior?',
+    a: 'Sí. Al iniciar por primera vez, WhispeRRust importa una sola vez %APPDATA%\\WhisperKey\\config.toml y reutiliza los modelos ya descargados en ~/.whisperkey/models.',
   },
 ];
 

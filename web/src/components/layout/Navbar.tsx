@@ -2,14 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { Download, Menu, Moon, Sun, X } from 'lucide-react';
 import Button from '../ui/Button';
 import GithubMark from '../ui/GithubMark';
-import { REPO_URL, SC_MARK, SC_URL, WHISPERKEY_MARK } from '../../constants';
+import { REPO_URL, SC_MARK, SC_URL, WHISPERRUST_MARK } from '../../constants';
 import { useTheme } from '../../theme';
 import './Navbar.css';
 
 const LINKS = [
   { href: '#dictado', label: 'Dictado' },
   { href: '#caracteristicas', label: 'Características' },
-  { href: '#empezar', label: 'Empezar' },
+  { href: '#empezar', label: 'Instalar' },
   { href: '#documentacion', label: 'Documentación' },
   { href: '#preguntas', label: 'Preguntas' },
 ];
@@ -72,8 +72,8 @@ export default function Navbar({ downloadUrl }: { downloadUrl: string }) {
         <div className="container nav__inner">
           <div className="nav__brand">
             <a href="#inicio" className="nav__home" onClick={closeMenu}>
-              <img src={WHISPERKEY_MARK} alt="" width={32} height={32} />
-              <span className="nav__name">WhisperKey</span>
+              <img src={WHISPERRUST_MARK} alt="" width={32} height={32} />
+              <span className="nav__name">WhispeRRust</span>
             </a>
             <span className="nav__divider" aria-hidden="true" />
             <a

@@ -18,10 +18,12 @@ Branch: `feat/rust-first-repo`, fast-forwarded into local `main` after the user'
 | ID | Specs | Route | Status | Commit |
 |----|-------|-------|--------|--------|
 | T1 | S1 | inline (deletions) | done | see Log |
-| T2 | S2 | inline (docs) | pending | — |
-| T3 | S3 | Antigravity (landing rewrite) | blocked on D2 | — |
+| T2 | S2 | inline (docs) | done | 408e069 |
+| T3 | S3 | Antigravity agent 18 (landing rewrite) | done, visual review pending | see Log |
 
 ## Log
 
 - **L1 (2026-12-17, user request, verbatim):** "Hay que mover la landing page y la documentación totalmente a la versión de Rust. La versión principal de esta herramienta ya va a ser la de Rust y la de Python y su versión en los binarios de c++ van a quedar como dos opciones secundarias. Así que Vamos a presentar este proyecto como una herramienta principalmente hecha en Rust."
 - **L2 (T1 evidence):** removed `whisperkey/`, `tests/`, `tools/`, `installer/`, `assets/`, `openspec/`, `sdd/`, `WhisperKey.spec`, `pyproject.toml`, `requirements.txt`, `install.py`. A grep of `desktop/` and `web/` shows no build reference to any removed path. Parent re-ran `cargo test --workspace`: 150 + 12 + 1 + 13 + 5 + 11 passed (1 GPU test ignored).
+- **L3 (2026-12-17, user decision on D2, verbatim):** "Same repo, latest". WhispeRRust releases go to `p5Patricio/WhisperKey` as latest (`v2.x`); Python stays on v1.x releases.
+- **L4 (T3 evidence):** agent 18 rewrote `web/` with real app screenshots and the brand palette, added a secondary-versions section, rebuilt `docs/`. Agent reported `pnpm --dir web build` and `lint` passing; parent re-ran the build: passed. Visual review pending.

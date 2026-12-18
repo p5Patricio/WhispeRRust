@@ -9,6 +9,7 @@ import DocsSection from './components/sections/DocsSection';
 import FaqSection from './components/sections/FaqSection';
 import FeaturesSection from './components/sections/FeaturesSection';
 import HeroSection from './components/sections/HeroSection';
+import SecondaryVersionsSection from './components/sections/SecondaryVersionsSection';
 import StatsSection from './components/sections/StatsSection';
 import StepsSection from './components/sections/StepsSection';
 import { FALLBACK_DOWNLOAD, FALLBACK_VERSION, REPO } from './constants';
@@ -47,6 +48,7 @@ export default function App() {
         <StepsSection version={version} downloadUrl={downloadUrl} />
         <DocsSection />
         <FaqSection />
+        <SecondaryVersionsSection />
         <BuiltBySection />
         <ClosingSection version={version} downloadUrl={downloadUrl} />
       </main>

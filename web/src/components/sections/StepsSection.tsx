@@ -2,8 +2,8 @@ import { Download, FileDown } from 'lucide-react';
 import Button from '../ui/Button';
 import CutCard from '../ui/CutCard';
 import SectionHeading from '../ui/SectionHeading';
-import appHome from '../../assets/app-inicio.png';
-import appSettings from '../../assets/app-ajustes.png';
+import appHistory from '../../assets/app-history.png';
+import appSettings from '../../assets/app-settings.png';
 import './StepsSection.css';
 
 interface StepsSectionProps {
@@ -14,24 +14,24 @@ interface StepsSectionProps {
 const STEPS = [
   {
     label: 'Paso 1',
-    title: 'Descarga el instalador',
-    text: 'Un archivo de 28 MB. Sin cuentas, sin tarjetas, sin telemetría. Se instala sin permisos de administrador.',
+    title: 'Descarga y ejecuta el instalador',
+    text: 'Instalador NSIS de ~470 MB (incluye las librerías del runtime CUDA). Requiere Windows 10 u 11 de 64 bits y una GPU NVIDIA. Sin cuentas ni registro.',
     image: null,
     alt: '',
   },
   {
     label: 'Paso 2',
-    title: 'El asistente hace el resto',
-    text: 'Detecta si tienes GPU NVIDIA o solo CPU, prueba el micrófono y te deja capturar tus propias teclas.',
-    image: appHome,
-    alt: 'Asistente de bienvenida de WhisperKey mostrando la detección de hardware',
+    title: 'Primer arranque: modelo automático para tu GPU',
+    text: 'Al abrirse elige el modelo según tu VRAM y lo descarga bajo demanda desde Hugging Face en ~/.whisperkey/models. Desde la barra lateral ajustas Model, Audio, Hotkeys, Overlay y System.',
+    image: appSettings,
+    alt: 'Pantalla de ajustes de modelo en WhispeRRust con selección de modelo Whisper, dispositivo CUDA, idioma y prompt inicial',
   },
   {
     label: 'Paso 3',
-    title: 'Ajusta lo que quieras, cuando quieras',
-    text: 'Modelo, micrófono, teclas, indicador e historial. Todo desde la bandeja del sistema, sin tocar un archivo de configuración.',
-    image: appSettings,
-    alt: 'Ventana de ajustes de WhisperKey',
+    title: 'Mantén F9 y habla (con historial siempre a mano)',
+    text: 'Mantén F9 para push-to-talk, pulsa F10 para manos libres o Esc para cancelar. Todos tus dictados quedan en Historial, agrupados por día, con búsqueda y copia en un clic.',
+    image: appHistory,
+    alt: 'Pantalla de historial de WhispeRRust con búsqueda de dictados, grupos por día y botón de copiar en un clic',
   },
 ];
 
@@ -40,7 +40,7 @@ export default function StepsSection({ version, downloadUrl }: StepsSectionProps
     <section id="empezar" className="section" aria-labelledby="steps-title">
       <div className="container">
         <div className="section__head">
-          <SectionHeading id="steps-title" eyebrow="Instalación" title="Instalar y hablar." />
+          <SectionHeading id="steps-title" eyebrow="Instalación" title="Instalar, elegir modelo y hablar." />
         </div>
 
         <ol className="steps">
@@ -53,7 +53,7 @@ export default function StepsSection({ version, downloadUrl }: StepsSectionProps
                 {i === 0 && (
                   <div className="step__cta">
                     <Button variant="primary" size="md" href={downloadUrl} leadingIcon={<Download size={16} />}>
-                      Descargar ahora
+                      Descargar para Windows
                     </Button>
                   </div>
                 )}
@@ -67,8 +67,8 @@ export default function StepsSection({ version, downloadUrl }: StepsSectionProps
                 <CutCard flat className="step__file">
                   <FileDown size={32} strokeWidth={1.5} aria-hidden="true" />
                   <div>
-                    <strong>WhisperKey-Setup.exe</strong>
-                    <span>28 MB · {version} · Windows 10 y 11</span>
+                    <strong>WhispeRRust · Setup NSIS (.exe)</strong>
+                    <span>~470 MB · {version} · Windows 10/11 64-bit · NVIDIA CUDA</span>
                   </div>
                 </CutCard>
               )}

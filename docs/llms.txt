@@ -1,14 +1,30 @@
-# WhisperKey — Dictado por Voz Local y Privado
+# WhispeRRust — Dictado por voz local en Rust con CUDA
 
-> WhisperKey es una herramienta de dictado por voz y transcripción en tiempo real que corre modelos de OpenAI Whisper localmente en tu hardware (GPU/CUDA o CPU) sin enviar audio a la nube. Desarrollada por Symmetrical Code y Patricio García.
+> WhispeRRust es una aplicación nativa de escritorio para Windows 10 y 11 (64 bits) de dictado por voz 100 % local y offline, escrita en Rust con Tauri 2, captura de audio con `cpal`, interfaz React + TypeScript y `whisper-rs` (bindings de `whisper.cpp`) sobre CUDA en un proceso sidecar aislado (`wk-inference` por NDJSON dentro de un Win32 Job Object). Desarrollada por Symmetrical Code y Patricio García bajo licencia MIT.
 
 ## Características Principales
-- 100% Offline y Privado: El audio nunca sale de tu equipo, ideal para código sensible, secretos y confidencialidad profesional.
-- Rendimiento Nativo: Impulsado por whisper.cpp con aceleración por hardware.
-- Bilingüe y Spanglish Técnico: Optimizado para transcripción fluida de términos de programación en inglés y español.
-- Integración Global: Dictado directo sobre cualquier editor de código, terminal o procesador de texto mediante atajo global.
+- 100 % offline y privado: el audio nunca sale de tu equipo.
+- Arquitectura nativa en Rust: Tauri 2, `cpal` y `whisper-rs` con CUDA en un sidecar (`wk-inference`) ligado a un Win32 Job Object para liberar recursos al cerrar.
+- Requisitos actuales: Windows 10/11 64-bit y GPU NVIDIA con CUDA (el soporte solo CPU está planificado y aún no está disponible).
+- Instalador NSIS (~470 MB): incluye las librerías del runtime CUDA.
+- Atajos configurables (por defecto): mantener `F9` para push-to-talk, `F10` para iniciar/detener manos libres y `Esc` para cancelar el dictado en curso.
+- Transcripción al soltar: transcribe el dictado completo y lo pega una sola vez donde está el cursor (`Ctrl+V` restaurando el portapapeles previo). Las pausas para pensar no cortan el texto; dictados largos (> 25 s) se dividen en una pausa real y se unen; pulsaciones muy cortas o silenciosas se descartan.
+- Bilingüe español/inglés y Spanglish técnico: detección automática de idioma y prompt inicial opcional para sesgar nombres propios y términos técnicos.
+- Modelos bajo demanda: selección automática según VRAM (`tiny`, `base`, `small`, `medium`, `large-v3`, además de `large-v3-turbo` y `large-v1`/`v2`) descargados desde Hugging Face en `~/.whisperkey/models`.
+- Game Mode: un interruptor detiene el proceso del modelo para liberar toda la VRAM y lo vuelve a cargar al desactivarse.
+- Píldora flotante sin foco (`Listening`, `Recording`, `Transcribing` con segundos transcurridos, `Cancelled`, `Error`), historial con búsqueda, grupos por día y copia en un clic, ícono en bandeja, inicio opcional con Windows y sonidos opcionales.
+- Migración desde la versión anterior: importa una sola vez `%APPDATA%\WhisperKey\config.toml` y reutiliza `~/.whisperkey/models`.
+
+## Compilar desde el código fuente
+- Requisitos: Rust estable (MSVC), CUDA 12.x, Node y pnpm.
+- Comandos: `cd desktop`, `pnpm install`, `pnpm tauri build`.
+
+## Opciones Secundarias
+- WhisperKey Python v2 (Python + binarios C++ de whisper.cpp, CPU o GPU, instalador de ~28 MB en releases v1.x): https://github.com/p5Patricio/WhisperKey/tree/v2-python-whispercpp
+- WhisperKey Python v1 (faster-whisper): https://github.com/p5Patricio/WhisperKey/tree/v1-python-fasterwhisper
+- Releases e instaladores: https://github.com/p5Patricio/WhisperKey/releases
 
 ## Enlaces Oficiales
-- [Sitio Web](https://whisperkey.symmetricalcode.com/): Descargas, documentación de instalación y requisitos de sistema.
-- [Symmetrical Code](https://www.symmetricalcode.com/): Estudio de desarrollo detrás de WhisperKey.
+- [Sitio Web](https://whisperkey.symmetricalcode.com/): Descargas, documentación e instalación.
+- [Symmetrical Code](https://www.symmetricalcode.com/): Estudio de desarrollo detrás de WhispeRRust.
 - [GitHub](https://github.com/p5Patricio/WhisperKey): Código fuente, releases y seguimiento de issues.

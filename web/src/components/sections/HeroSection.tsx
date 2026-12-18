@@ -5,7 +5,7 @@ import GithubMark from '../ui/GithubMark';
 import SymmetryBackdrop from '../ui/SymmetryBackdrop';
 import Waveform from '../ui/Waveform';
 import { REPO_URL } from '../../constants';
-import pillListening from '../../assets/pill-escuchando.png';
+import appDictate from '../../assets/app-dictate.png';
 import './HeroSection.css';
 
 interface HeroSectionProps {
@@ -19,15 +19,15 @@ export default function HeroSection({ version, downloadUrl }: HeroSectionProps) 
       <SymmetryBackdrop />
 
       <div className="container hero__inner">
-        <p className="mono-label hero__eyebrow">{version} · Local · Sin nube</p>
+        <p className="mono-label hero__eyebrow">WhispeRRust · {version} · Rust + Tauri 2 · Local</p>
 
-        <h1 className="hero__title">Dictado por voz que no sale de tu equipo.</h1>
+        <h1 className="hero__title">Dictado por voz nativo en Rust, sin salir de tu equipo.</h1>
 
         <Waveform mode="still" size="lg" className="hero__wave" />
 
         <p className="hero__lead">
-          Convierte tu voz en texto donde ya estás escribiendo. Whisper corre en tu propia GPU o CPU, entiende el
-          Spanglish técnico y pega el resultado en cualquier aplicación.
+          Aplicación nativa de escritorio para Windows hecha en Rust con Tauri 2 y whisper-rs sobre CUDA. Habla en
+          español, inglés o Spanglish técnico y el texto se pega donde está tu cursor, 100 % offline.
         </p>
 
         <div className="hero__actions">
@@ -40,23 +40,42 @@ export default function HeroSection({ version, downloadUrl }: HeroSectionProps) 
         </div>
 
         <ul className="hero__facts mono-label">
-          <li>Instalador de 28 MB</li>
           <li>Windows 10 y 11 · 64 bits</li>
+          <li>Requiere GPU NVIDIA (CUDA)</li>
+          <li>Instalador NSIS (~470 MB)</li>
           <li>Licencia MIT</li>
         </ul>
 
+        <p className="hero__note">
+          El soporte solo CPU está planificado y aún no está disponible.{' '}
+          <a href="#otras-versiones">¿Sin GPU NVIDIA? Ver opciones anteriores</a>
+        </p>
+
         <CutCard flat className="hero__product">
           <img
-            className="hero__pill"
-            src={pillListening}
-            width={351}
-            height={86}
-            alt="Indicador de WhisperKey mostrando «Escuchando»"
+            className="hero__screen"
+            src={appDictate}
+            width={1920}
+            height={1280}
+            alt="Pantalla principal de WhispeRRust mostrando la tecla F9 de dictado, el uso de VRAM, Game Mode y el último dictado"
           />
-          <div className="hero__product-meta">
-            <p>Esto es todo lo que aparece en pantalla mientras dictas.</p>
+          <div className="hero__product-bar">
+            <span className="hero__status">
+              <span className="hero__dot" aria-hidden="true" />
+              Listo para dictar
+            </span>
             <p className="hero__hint">
-              Mantén <kbd className="keycap">F9</kbd> y habla
+              <span>
+                Mantén <kbd className="keycap">F9</kbd> para dictar
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                <kbd className="keycap">F10</kbd> manos libres
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                <kbd className="keycap">Esc</kbd> cancela
+              </span>
             </p>
           </div>
         </CutCard>

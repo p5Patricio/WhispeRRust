@@ -5,8 +5,8 @@ import CutCard from '../ui/CutCard';
 import SectionHeading from '../ui/SectionHeading';
 import Waveform from '../ui/Waveform';
 import { useDictationDemo } from '../../useDictationDemo';
-import pillListening from '../../assets/pill-escuchando.png';
-import pillTranscribing from '../../assets/pill-transcribiendo.png';
+import pillListening from '../../assets/pill-listening.png';
+import pillTranscribing from '../../assets/pill-transcribing.png';
 import './DemoSection.css';
 
 const SAMPLES = [
@@ -39,9 +39,9 @@ export default function DemoSection() {
         <div className="section__head">
           <SectionHeading
             id="demo-title"
-            eyebrow="Pruébalo aquí"
-            title="Mantén la tecla. Habla. Suelta."
-            description="Así se siente dictar con WhisperKey. Mantén presionado el botón, o la tecla F9 de tu teclado, y suelta cuando termines."
+            eyebrow="Así se siente"
+            title="Mantén F9. Habla. Suelta."
+            description="El dictado completo se transcribe al soltar la tecla y se pega una sola vez donde está tu cursor, restaurando tu portapapeles. Las pausas para pensar no cortan el texto. Pruébalo con el botón o con F9."
           />
         </div>
 
@@ -51,7 +51,7 @@ export default function DemoSection() {
               <span className="demo__dot" aria-hidden="true" />
               {STATUS_LABEL[status]}
             </p>
-            <span className="demo__meta">whisper.cpp · local</span>
+            <span className="demo__meta">whisper-rs · CUDA · local</span>
           </div>
 
           <div className="demo__stage">
@@ -61,10 +61,10 @@ export default function DemoSection() {
                 <img
                   className="demo__pill"
                   src={listening ? pillListening : pillTranscribing}
-                  alt={`Indicador de WhisperKey: ${STATUS_LABEL[status]}`}
+                  alt={`Indicador flotante de WhispeRRust: ${STATUS_LABEL[status]}`}
                 />
               ) : (
-                <span className="demo__idle">Esperando tu voz</span>
+                <span className="demo__idle">Esperando tu voz · la píldora nunca roba el foco</span>
               )}
             </div>
           </div>
@@ -96,7 +96,8 @@ export default function DemoSection() {
               {listening ? 'Suelta para transcribir' : 'Mantén para dictar'}
             </Button>
             <span className="demo__or">
-              o mantén <kbd className="keycap">F9</kbd>
+              o mantén <kbd className="keycap">F9</kbd> · en la app: <kbd className="keycap">F10</kbd> manos libres,{' '}
+              <kbd className="keycap">Esc</kbd> cancela
             </span>
           </div>
         </CutCard>

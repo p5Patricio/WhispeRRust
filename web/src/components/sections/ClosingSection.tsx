@@ -20,9 +20,9 @@ export default function ClosingSection({ version, downloadUrl }: ClosingSectionP
         />
         <div className="closing__actions">
           <Button variant="primary" size="lg" href={downloadUrl} leadingIcon={<Download size={18} />}>
-            Descargar WhisperKey
+            Descargar WhispeRRust
           </Button>
-          <p className="mono-label closing__meta">{version} · Windows 10 y 11 · 28 MB</p>
+          <p className="mono-label closing__meta">{version} · Windows 10/11 64-bit · NVIDIA CUDA · ~470 MB</p>
         </div>
       </div>
     </section>

@@ -4,11 +4,12 @@ import SectionHeading from '../ui/SectionHeading';
 import './ComparisonSection.css';
 
 const ROWS = [
-  ['Privacidad del audio', 'Todo en tu máquina', 'Enviado a servidores externos'],
-  ['Costo', 'Gratis y de código abierto', 'Suele requerir una suscripción'],
-  ['Sin conexión', 'Funciona completo', 'Requiere internet siempre'],
-  ['Spanglish técnico', 'Nativo, con contexto propio', 'Rígido o de un solo idioma'],
-  ['Auditoría', 'Código abierto, licencia MIT', 'Propietario y cerrado'],
+  ['Privacidad del audio', '100 % local, nada sale de tu equipo', 'Audio enviado a servidores externos'],
+  ['Funcionamiento sin conexión', 'Totalmente offline tras descargar el modelo', 'Requiere internet siempre'],
+  ['Costo y código', 'Gratis y abierto bajo licencia MIT', 'Suele requerir suscripción y código cerrado'],
+  ['Spanglish técnico', 'Bilingüe ES/EN con detección automática y prompt inicial', 'Suele fallar al alternar idiomas'],
+  ['Gestión de recursos', 'Game Mode libera toda la VRAM con un interruptor', 'Sujeto a límites y cuotas del servicio'],
+  ['Requisito actual', 'Windows 10/11 64-bit con GPU NVIDIA (CUDA)', 'Cualquier equipo con conexión'],
 ];
 
 export default function ComparisonSection() {
@@ -25,9 +26,9 @@ export default function ComparisonSection() {
               <tr>
                 <th scope="col">Característica</th>
                 <th scope="col" className="compare__us">
-                  WhisperKey
+                  WhispeRRust
                 </th>
-                <th scope="col">Servicios en la nube</th>
+                <th scope="col">Dictado en la nube</th>
               </tr>
             </thead>
             <tbody>

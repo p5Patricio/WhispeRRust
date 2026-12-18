@@ -12,8 +12,8 @@ export default function BuiltBySection() {
         <SectionHeading
           id="built-by-title"
           eyebrow="Hecho por"
-          title="WhisperKey lo construye Symmetrical Code."
-          description="Symmetrical Code es un estudio de desarrollo de software. Diseñamos y construimos productos digitales, y WhisperKey es uno de ellos: una herramienta de dictado local, de código abierto y pensada para quienes escriben todos los días."
+          title="WhispeRRust lo construye Symmetrical Code."
+          description="Symmetrical Code es un estudio de desarrollo de software. Diseñamos y construimos productos digitales, y WhispeRRust es uno de ellos: una herramienta nativa de dictado local, de código abierto y pensada para quienes escriben todos los días."
         />
 
         <CutCard flat className="built-by__card">

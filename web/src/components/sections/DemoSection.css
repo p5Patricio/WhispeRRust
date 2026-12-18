@@ -42,6 +42,10 @@
   background: var(--subtle);
 }
 
+.demo__status[data-status='ready'] .demo__dot {
+  background: var(--ok);
+}
+
 .demo__status[data-status='listening'] .demo__dot {
   background: var(--brand-blue);
 }

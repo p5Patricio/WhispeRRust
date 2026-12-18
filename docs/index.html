@@ -3,33 +3,33 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#05070b" />
+    <meta name="theme-color" content="#0d111c" />
     <meta name="color-scheme" content="dark light" />
-    <title>WhisperKey — Dictado por voz local, sin nube y bilingüe</title>
-    <meta name="description" content="Convierte tu voz en texto con OpenAI Whisper corriendo localmente en tu GPU o CPU. Sin conexión, privado y optimizado para Spanglish técnico." />
-    <meta name="keywords" content="Whisper, OpenAI, speech-to-text, dictado por voz, whisper.cpp, transcripción local, offline, GPU, CUDA, Spanglish" />
+    <title>WhispeRRust — Dictado por voz local en Rust con CUDA</title>
+    <meta name="description" content="Dictado por voz 100 % local y offline para Windows, escrito en Rust con Tauri 2 y whisper-rs sobre CUDA. Bilingüe español/inglés y Spanglish técnico." />
+    <meta name="keywords" content="WhispeRRust, Rust, Tauri 2, whisper-rs, whisper.cpp, dictado por voz, transcripción local, offline, Windows, CUDA, NVIDIA, Spanglish" />
     <meta name="author" content="Symmetrical Code" />
 
     <link rel="canonical" href="https://whisperkey.symmetricalcode.com/" />
 
     <!-- Open Graph -->
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="WhisperKey — Dictado por voz local en tu máquina" />
-    <meta property="og:description" content="Convierte tu voz en texto con Whisper local. Sin nube, sin suscripciones y privado." />
-    <meta property="og:image" content="https://whisperkey.symmetricalcode.com/assets/logo.png" />
+    <meta property="og:title" content="WhispeRRust — Dictado por voz local en Rust" />
+    <meta property="og:description" content="Dictado por voz 100 % local y offline para Windows, hecho en Rust con Tauri 2 y whisper-rs sobre CUDA." />
     <meta property="og:url" content="https://whisperkey.symmetricalcode.com/" />
-    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:card" content="summary" />
 
     <!-- JSON-LD Structured Data -->
     <script type="application/ld+json">
     {
       "@context": "https://schema.org",
       "@type": "SoftwareApplication",
-      "name": "WhisperKey",
+      "name": "WhispeRRust",
       "url": "https://whisperkey.symmetricalcode.com/",
       "applicationCategory": "UtilitiesApplication",
-      "operatingSystem": "Windows, Linux, macOS",
-      "description": "Herramienta de dictado por voz local en tiempo real impulsada por whisper.cpp y OpenAI Whisper. Funciona sin conexión, es privada y está optimizada para Spanglish técnico.",
+      "operatingSystem": "Windows 10, Windows 11 (64-bit)",
+      "softwareRequirements": "NVIDIA GPU con CUDA",
+      "description": "Aplicación nativa de dictado por voz local y offline para Windows, escrita en Rust con Tauri 2, cpal y whisper-rs sobre CUDA. Optimizada para español, inglés y Spanglish técnico.",
       "offers": {
         "@type": "Offer",
         "price": "0",
@@ -43,7 +43,7 @@
     }
     </script>
 
-    <link rel="icon" type="image/png" href="assets/icons/tray_ready.png" />
+    <link rel="icon" type="image/svg+xml" href="assets/whisperrust-logo.svg" />
 
     <!-- Applies the saved theme before first paint so there is no flash. Mirrors src/theme.ts. -->
     <script>
@@ -55,15 +55,15 @@
             root.classList.remove('dark');
             root.classList.add('light');
             var meta = document.querySelector('meta[name="theme-color"]');
-            if (meta) meta.setAttribute('content', '#f5f7fa');
+            if (meta) meta.setAttribute('content', '#f4f7fc');
           }
         } catch (e) {}
       })();
     </script>
-    <script type="module" crossorigin src="./assets/index-Cd0tEh-B.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-DREp27WJ.css">
+    <script type="module" crossorigin src="./assets/index-BlKQ0q5Y.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-D8ehHMxF.css">
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root"></div>
   </body>
 </html>

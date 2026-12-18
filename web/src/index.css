@@ -1,30 +1,31 @@
-/* WhisperKey — Symmetrical Code design system.
-   Tokens and base styles ported from the studio's DESIGN.md (§3 color,
-   §4 type, §5 layout). Theme is switched by html.dark / html.light. */
+/* WhispeRRust — Symmetrical Code design system adapted to the WhispeRRust palette.
+   Theme is switched by html.dark / html.light. */
 
 :root,
 html.dark {
   color-scheme: dark;
 
-  --bg: #05070b;
-  --surface: #0a0e16;
-  --raised: #121a28;
-  --line: rgba(214, 226, 245, 0.09);
-  --line-2: rgba(214, 226, 245, 0.19);
-  --text: #e6ecf5;
-  --muted: #8c97aa;
-  --subtle: #5e687b;
-  --brand-blue: #005cfd;
-  --brand-blue-hover: #1f70ff;
-  --brand-cyan: #02e0fb;
-  --brand-deep: #003aae;
+  --bg: #0d111c;
+  --surface: #131a2b;
+  --raised: #1a243b;
+  --rim: #22304d;
+  --line: rgba(34, 48, 77, 0.85);
+  --line-2: #2e4066;
+  --text: #e6edfb;
+  --muted: #8a96b0;
+  --subtle: #64728e;
+  --brand-blue: #1e6fff;
+  --brand-blue-hover: #155ee0;
+  --brand-cyan: #00e5ff;
+  --brand-deep: #134ec2;
+  --ok: #22c55e;
   --on-brand: #ffffff;
-  --focus: #02e0fb;
-  --grid: rgba(110, 150, 225, 0.08);
-  --glow: rgba(0, 92, 253, 0.45);
-  --glow-2: rgba(2, 224, 251, 0.22);
+  --focus: #00e5ff;
+  --grid: rgba(34, 48, 77, 0.35);
+  --glow: rgba(30, 111, 255, 0.38);
+  --glow-2: rgba(0, 229, 255, 0.18);
 
-  /* Accent for small text and glyphs. Dark: cyan (brand-blue is 3.8:1 on --bg). */
+  /* Accent for small text and glyphs. Dark: cyan clears AA on --bg and --surface. */
   --accent-text: var(--brand-cyan);
 
   --ff-display: 'Syne Variable', 'Syne', 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
@@ -35,25 +36,27 @@ html.dark {
 html.light {
   color-scheme: light;
 
-  --bg: #f5f7fa;
+  --bg: #f4f7fc;
   --surface: #ffffff;
-  --raised: #e9eef5;
-  --line: rgba(10, 22, 46, 0.1);
-  --line-2: rgba(10, 22, 46, 0.2);
-  --text: #0a0f1a;
-  --muted: #566175;
-  --subtle: #8a93a4;
-  --brand-blue: #0052e6;
-  --brand-blue-hover: #0046c8;
-  --brand-cyan: #0089b8;
-  --brand-deep: #003aae;
+  --raised: #e8eef8;
+  --rim: #cbd6ea;
+  --line: rgba(19, 26, 43, 0.11);
+  --line-2: rgba(19, 26, 43, 0.22);
+  --text: #0d111c;
+  --muted: #4b5770;
+  --subtle: #74819b;
+  --brand-blue: #165ee0;
+  --brand-blue-hover: #104fc4;
+  --brand-cyan: #007ea7;
+  --brand-deep: #0e41a3;
+  --ok: #15803d;
   --on-brand: #ffffff;
-  --focus: #0052e6;
-  --grid: rgba(0, 60, 170, 0.07);
-  --glow: rgba(0, 92, 253, 0.2);
-  --glow-2: rgba(2, 190, 235, 0.16);
+  --focus: #165ee0;
+  --grid: rgba(22, 94, 224, 0.08);
+  --glow: rgba(30, 111, 255, 0.18);
+  --glow-2: rgba(0, 229, 255, 0.14);
 
-  /* Light: brand-blue clears 4.5:1 on --bg (5.9:1); brand-cyan does not (3.7:1). */
+  /* Light: brand-blue clears 4.5:1 on --bg and --surface. */
   --accent-text: var(--brand-blue);
 }
 

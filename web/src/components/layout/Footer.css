@@ -11,10 +11,17 @@
   border-bottom: 1px solid var(--line);
 }
 
-@media (min-width: 768px) {
+@media (min-width: 560px) {
   .footer__grid {
-    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr);
-    gap: 48px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 36px;
+  }
+}
+
+@media (min-width: 900px) {
+  .footer__grid {
+    grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr));
+    gap: 40px;
   }
 }
 

@@ -42,8 +42,7 @@
 }
 
 .nav__home img {
-  /* The mark is a wide banner; crop to its centered keycap. */
-  object-fit: cover;
+  object-fit: contain;
   object-position: center;
 }
 

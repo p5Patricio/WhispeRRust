@@ -1,38 +1,38 @@
-import { Languages, Lock, MemoryStick, MousePointerClick, PictureInPicture2, Zap } from 'lucide-react';
+import { AudioLines, ClipboardCheck, Cpu, Gamepad2, Languages, PictureInPicture2 } from 'lucide-react';
 import InfoCard from '../ui/InfoCard';
 import SectionHeading from '../ui/SectionHeading';
 import './CardGrid.css';
 
 const FEATURES = [
   {
-    icon: Zap,
-    title: 'Motor C++ residente',
-    text: 'El modelo queda cargado en memoria. Cada dictado paga solo la inferencia, no la carga desde disco.',
+    icon: Cpu,
+    title: 'Proceso CUDA aislado',
+    text: 'whisper-rs corre en un sidecar independiente (wk-inference) que habla NDJSON dentro de un Win32 Job Object: si cierras la app, el proceso termina con ella.',
   },
   {
-    icon: Lock,
-    title: 'Privado por construcción',
-    text: 'Tu voz no sale de tu computadora. Sin metadatos, sin llamadas a servidores remotos, sin cuentas.',
+    icon: AudioLines,
+    title: 'Sin cortes al pensar',
+    text: 'Transcribe todo al soltar y pega una sola vez. Las pausas para pensar no cortan la frase; dictados de más de 25 s se dividen en una pausa real y se unen. Pulsaciones muy cortas o silenciosas se descartan.',
   },
   {
     icon: Languages,
-    title: 'Spanglish técnico',
-    text: '«Haz un pull request», «revisa el backend», «deploy en staging». Entiende cómo hablas de verdad.',
+    title: 'Bilingüe y Spanglish técnico',
+    text: 'Entiende español e inglés mezclados con detección automática de idioma y un prompt inicial opcional para sesgar nombres propios y términos técnicos.',
   },
   {
-    icon: MousePointerClick,
-    title: 'Inyección transparente',
-    text: 'El texto aparece en VS Code, Cursor, Slack u Obsidian. Tu portapapeles queda como estaba.',
+    icon: Gamepad2,
+    title: 'Game Mode y VRAM bajo control',
+    text: 'Un solo interruptor detiene el proceso del modelo y libera toda la VRAM de tu GPU. Al desactivarlo, el modelo vuelve a cargarse.',
   },
   {
     icon: PictureInPicture2,
-    title: 'Indicador discreto',
-    text: 'Una píldora en la esquina te dice si está escuchando o transcribiendo. Nada más ocupa la pantalla.',
+    title: 'Píldora flotante e historial',
+    text: 'Overlay sin robar foco (Listening, Recording, Transcribing con segundos, Cancelled, Error) e historial con búsqueda, grupos por día y copia en un clic.',
   },
   {
-    icon: MemoryStick,
-    title: 'Control de la VRAM',
-    text: 'Libera la memoria de la GPU desde la bandeja cuando necesites todo el equipo para otra cosa.',
+    icon: ClipboardCheck,
+    title: 'Pega limpio y sin rastro',
+    text: 'Inyecta el texto donde esté tu cursor mediante Ctrl+V y restaura el contenido previo de tu portapapeles.',
   },
 ];
 
@@ -44,8 +44,8 @@ export default function FeaturesSection() {
           <SectionHeading
             id="features-title"
             eyebrow="Cómo está hecho"
-            title="Rápido porque no sale de tu máquina."
-            description="Un motor en C++ que se queda cargado, y un pipeline de audio que no pierde una sílaba."
+            title="Nativo en Rust, pensado para dictar todos los días."
+            description="Captura de audio con cpal, inferencia CUDA aislada en wk-inference e interfaz React sobre Tauri 2."
           />
         </div>
         <div className="card-grid">
