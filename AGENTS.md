@@ -23,7 +23,7 @@ Este documento define la arquitectura, normas y directrices operativas que **tod
 
 ### Componentes clave
 
-1. **Sidecar de inferencia (`desktop/crates/wk-inference`):** proceso aparte que carga el modelo con `whisper-rs` y habla NDJSON por stdin/stdout. La app lo lanza dentro de un **Win32 Job Object** (`src-tauri/src/job.rs`) con `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: si la app termina o crashea, Windows mata el sidecar y libera la VRAM. El Modo Juego detiene el sidecar. Se distribuyen dos binarios: `wk-inference.exe` (feature `cuda`, activa por defecto) y `wk-inference-cpu.exe` (`--no-default-features`, sin dependencias de NVIDIA). Con `model.device = "auto"` la app usa CUDA si existe `nvcuda.dll` y pasa a CPU si falla.
+1. **Sidecar de inferencia (`desktop/crates/wk-inference`):** proceso aparte que carga el modelo con `whisper-rs` y habla NDJSON por stdin/stdout. La app lo lanza dentro de un **Win32 Job Object** (`src-tauri/src/job.rs`) con `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: si la app termina o crashea, Windows mata el sidecar y libera la VRAM. El Modo Juego detiene el sidecar. Se distribuyen dos binarios: `wk-inference.exe` (feature `cuda`, activa por defecto) y `wk-inference-cpu.exe` (`--no-default-features`, sin dependencias de NVIDIA). Con `model.device = "auto"` la app usa CUDA si existe `nvcuda.dll` y pasa a CPU si falla o si no termina de cargar en 120 s (`DEFAULT_CUDA_LOAD_TIMEOUT`; la primera carga en GPU anteriores a RTX 20 compila los kernels).
 2. **Protocolo (`desktop/crates/wk-protocol`):** tipos de los mensajes NDJSON compartidos por la app y el sidecar.
 3. **Audio (`desktop/crates/wk-audio`):** captura con `cpal`, resampleo a 16 kHz, RMS para el VAD y `AudioChunker`. Un dictado se acumula entero y se transcribe al soltar; solo se parte después de 25 s, en el punto más silencioso de los últimos 6 s (corte duro a 30 s). Los dictados cortos o en silencio se descartan con un transcript final vacío.
 4. **App Tauri (`desktop/src-tauri/src`):**
@@ -60,6 +60,7 @@ WhisperKey/
 
 - **Instalador:** `cd desktop && pnpm tauri build` genera el instalador NSIS en `desktop/target/release/bundle/nsis/` (~1 GB; incluye los dos sidecars, el modelo `small` y `cudart64_12.dll`, `cublas64_12.dll` y `cublasLt64_12.dll`). Requiere Rust estable MSVC, CUDA 12.x (`CUDA_PATH`), Node y pnpm.
 - **Flags de compilación (`desktop/.cargo/config.toml`):** `CMAKE_CUDA_ARCHITECTURES` cubre de GTX 900 a RTX 50, `GGML_NATIVE=OFF` evita atar el binario al procesador que compila, y `CMAKE_C(XX)_FLAGS_RELEASE` repone `/O2`, que el crate `cmake` omite con el generador de Visual Studio. No los quites.
+- **Hooks del instalador (`desktop/src-tauri/nsis/hooks.nsh`):** NSIS busca la carpeta anterior en `HKCU\Software\<publisher>\<producto>`. Si cambia `bundle.publisher`, hay que migrar esa clave; si no, la actualización falla con "Error launching installer".
 - **Releases:** cada release lleva también el `.sha256` del instalador (lo verifica el updater de la versión Python).
 - **Publicación:** los releases van en este mismo repo (`p5Patricio/WhisperKey`) como release "latest" con tags `v2.x`. Las versiones Python quedan en los releases `v1.x`. El updater de la versión Python ofrece el último release; tenelo en cuenta al publicar.
 - **Landing:** `pnpm --dir web build` regenera `docs/`, que GitHub Pages sirve desde `main`.

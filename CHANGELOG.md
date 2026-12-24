@@ -24,6 +24,10 @@ installers in the v1.x releases.
 - A short welcome tour checks the microphone and walks through a first dictation.
 - The microphone can be changed without restarting the app.
 - Faster engine: whisper.cpp was being built without compiler optimizations.
+- If the graphics card does not finish loading the engine within two minutes, the
+  app switches to the CPU engine instead of waiting forever.
+- Upgrading over an earlier WhispeRRust build works with the "Uninstall before
+  installing" option and keeps "Start with Windows".
 
 ## v1.4.3 — The indicator sits on the taskbar again
 
