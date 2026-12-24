@@ -17,7 +17,7 @@ export default function BuiltBySection() {
         />
 
         <CutCard flat className="built-by__card">
-          <Wordmark size={48} />
+          <Wordmark />
           <p className="built-by__tagline">{SC_TAGLINE}</p>
           <Button variant="secondary" size="md" href={SC_URL} external arrow>
             Conoce Symmetrical Code

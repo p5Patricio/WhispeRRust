@@ -21,27 +21,28 @@ export default function ComparisonSection() {
         </div>
 
         <CutCard flat className="compare">
-          <table className="compare__table">
-            <thead>
-              <tr>
-                <th scope="col">Característica</th>
-                <th scope="col" className="compare__us">
+          {/* Explicit roles keep the table semantics when phones switch it to grid. */}
+          <table role="table" className="compare__table">
+            <thead role="rowgroup">
+              <tr role="row">
+                <th role="columnheader" scope="col">Característica</th>
+                <th role="columnheader" scope="col" className="compare__us">
                   WhispeRRust
                 </th>
-                <th scope="col">Dictado en la nube</th>
+                <th role="columnheader" scope="col">Dictado en la nube</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody role="rowgroup">
               {ROWS.map(([topic, ours, theirs]) => (
-                <tr key={topic}>
-                  <th scope="row">{topic}</th>
-                  <td className="compare__us">
+                <tr role="row" key={topic}>
+                  <th role="rowheader" scope="row">{topic}</th>
+                  <td role="cell" className="compare__us">
                     <div className="compare__yes">
                       <Check size={15} strokeWidth={2.25} aria-hidden="true" />
                       <span>{ours}</span>
                     </div>
                   </td>
-                  <td className="compare__them">{theirs}</td>
+                  <td role="cell" className="compare__them">{theirs}</td>
                 </tr>
               ))}
             </tbody>

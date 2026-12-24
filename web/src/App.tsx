@@ -23,7 +23,10 @@ export default function App() {
     fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { signal: controller.signal })
       .then((r) => r.json())
       .then((release) => {
-        if (release.tag_name) setVersion(release.tag_name);
+        // v1.x releases are the Python app: never offer them as WhispeRRust.
+        const major = Number(/^v?(\d+)\./.exec(release.tag_name ?? '')?.[1]);
+        if (!(major >= 2)) return;
+        setVersion(release.tag_name);
         const exe = release.assets?.find((a: { name?: string }) => a.name?.endsWith('.exe'));
         if (exe?.browser_download_url) setDownloadUrl(exe.browser_download_url);
       })
