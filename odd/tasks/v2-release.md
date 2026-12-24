@@ -28,7 +28,7 @@ Out of scope: in-app updater, code signing certificate (needs a purchase or an a
 | T3 | S4, S3e | UI by Antigravity agent 21 | done | `0f7a2cc`; every state captured at 820x560 and 960x640 |
 | T4 | S3, S4 | inline: full suite, GPU and CPU runs, installer build | done | reopened by L10; load timeout `da92b53`, upgrade fix `7ccd071` |
 | T5 | S6 | inline | done | |
-| T6 | S5 | inline, needs the user's go-ahead to publish | pending | |
+| T6 | S5 | inline | done | tag `v2.0.0` on `09c5d03`; see L15 and L16 |
 
 T2 and T3 run in parallel with disjoint edit surfaces and one shared command contract.
 
@@ -48,3 +48,5 @@ T2 and T3 run in parallel with disjoint edit surfaces and one shared command con
 - **L12 (load timeout, `da92b53`, closes the wait in L8):** a CUDA load that takes over 120 s is stopped; `auto` switches to the CPU engine and `cuda` reports an error. The cause of the stalls in L8 is still unconfirmed.
 - **L13 (compatibility):** checked on one PC (RTX 4060 Laptop, i7-12650H). RTX 4060: loads in 1.2 s. Older GPUs, simulated with a build that has only their portable kernels: correct transcripts, first load 17.4 s, then 1.6 s. NVIDIA driver without a usable GPU: transcribes on the CPU. CPU engine: 1.6 s for a 7 s clip once warm. AMD and Intel GPUs: the CPU engine is chosen (covered by tests), no GPU acceleration. Without AVX2 the app shows an error; a trial engine without AVX took 16 to 18 s for the same clip. No real PC with an AMD GPU, without NVIDIA or with another GPU generation was available.
 - **L14 (installer, replaces L9):** `WhispeRRust_2.0.0_x64-setup.exe`, 1,000,999,931 bytes, SHA-256 `8e9974fe1b0576357f2b557407541ec06fadb36b64fe8e312adf69d3cdd8d8da`. In the installed app, the GPU and CPU engines both loaded and their files match the tested ones. A dictation with a real voice in the installed 2.0.0 is still to be done.
+- **L15 (user, 2026-12-24, verbatim):** "Ya probé el dictado y funciona, publica la versión 2.0.0 En la documentación del repositorio deja claro en qué dispositivos estamos seguros de que funciona la herramienta y en cuáles no estamos seguros Aclara si se necesita una GPU o si solo se necesita una CPU, etc. Y deja el .exe listo para que cualquier persona lo pueda descargar Y usar la nueva herramienta en Rust."
+- **L16 (published):** README, landing and release notes list tested and untested devices. `main`, `v1-python-fasterwhisper` and `v2-python-whispercpp` pushed. Release v2.0.0 is the latest one, with the installer and its `.sha256`; GitHub reports the same SHA-256 as L14.
