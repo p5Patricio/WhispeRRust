@@ -1075,3 +1075,101 @@ fn bundled_small_model_is_used_in_place_without_network_on_auto_load() {
         .join("ggml-small.bin")
         .exists());
 }
+
+#[test]
+fn auto_falls_back_to_cpu_when_cuda_load_times_out() {
+    let sink = RecordingSink::new();
+    let mut cfg = dual_engine_config("auto", true, "slow-load", "normal");
+    cfg.cuda_load_timeout = Some(Duration::from_millis(500));
+    let manager = SidecarManager::with_config(sink.clone(), cfg);
+
+    manager.engine_load().expect("engine_load should succeed");
+    let ready = sink.wait_for_status("ready", Duration::from_secs(10));
+    assert_eq!(ready.gpu, Some(false));
+    assert!(
+        !sink.statuses().iter().any(|s| s.state == "error"),
+        "fallback must not emit an intermediate error status: {:?}",
+        sink.statuses()
+    );
+    sink.assert_stderr_count("tag=cuda", 1);
+    sink.assert_stderr_count("tag=cpu", 1);
+    sink.assert_stderr_count("falling back to CPU engine", 1);
+    assert!(manager.is_ready());
+}
+
+#[test]
+fn explicit_cuda_load_timeout_stops_the_engine_and_reports_an_error() {
+    let sink = RecordingSink::new();
+    let mut cfg = dual_engine_config("cuda", true, "slow-load", "normal");
+    cfg.cuda_load_timeout = Some(Duration::from_millis(500));
+    let manager = SidecarManager::with_config(sink.clone(), cfg);
+
+    manager.engine_load().expect("spawn should succeed");
+    let pid = manager.child_pid().expect("child should be running");
+    let err = sink.wait_for_status("error", Duration::from_secs(10));
+    let message = err.message.expect("timeout error should carry a message");
+    assert!(
+        message.contains("did not finish loading"),
+        "unexpected timeout message: {message}"
+    );
+    #[cfg(windows)]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while is_process_alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!is_process_alive(pid), "timed out child should be stopped");
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+    sink.assert_stderr_count("tag=cpu", 0);
+    assert_eq!(sink.wait_for_status_count("error", 1, Duration::from_secs(1)).state, "error");
+    assert_eq!(sink.statuses().iter().filter(|s| s.state == "loading").count(), 1);
+}
+
+#[test]
+fn load_timeout_does_not_disturb_an_engine_that_became_ready() {
+    let sink = RecordingSink::new();
+    let mut cfg = dual_engine_config("auto", true, "normal", "normal");
+    cfg.cuda_load_timeout = Some(Duration::from_millis(500));
+    let manager = SidecarManager::with_config(sink.clone(), cfg);
+
+    manager.engine_load().expect("engine_load should succeed");
+    sink.wait_for_status("ready", Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(1000));
+
+    assert!(manager.is_ready());
+    sink.assert_stderr_count("tag=cuda", 1);
+    assert_eq!(sink.count_stderr_containing("tag=cpu"), 0);
+}
+
+#[test]
+fn load_timeout_does_not_apply_to_the_cpu_engine() {
+    let sink = RecordingSink::new();
+    let mut cfg = dual_engine_config("cpu", true, "normal", "slow-load");
+    cfg.cuda_load_timeout = Some(Duration::from_millis(300));
+    let manager = SidecarManager::with_config(sink.clone(), cfg);
+
+    manager.engine_load().expect("engine_load should succeed");
+    sink.wait_for_stderr_contains("slow-load started", Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(1000));
+
+    assert_eq!(manager.status().state, "loading");
+    sink.assert_stderr_count("tag=cpu", 1);
+}
+
+#[test]
+fn game_mode_before_load_timeout_stays_stopped() {
+    let sink = RecordingSink::new();
+    let mut cfg = dual_engine_config("auto", true, "slow-load", "normal");
+    cfg.cuda_load_timeout = Some(Duration::from_millis(700));
+    let manager = SidecarManager::with_config(sink.clone(), cfg);
+
+    manager.engine_load().expect("engine_load should succeed");
+    sink.wait_for_stderr_contains("slow-load started", Duration::from_secs(5));
+    manager.game_mode_on().expect("game_mode_on should succeed");
+    std::thread::sleep(Duration::from_millis(1200));
+
+    assert_eq!(manager.status().state, "stopped");
+    assert_eq!(sink.count_stderr_containing("tag=cpu"), 0);
+}

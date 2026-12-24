@@ -6,7 +6,7 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use wk_protocol::{encode_samples, read_message, write_message, ProtocolError, Request, Response};
@@ -57,6 +57,11 @@ pub trait EventSink: Send + Sync + 'static {
     fn log_stderr(&self, line: &str);
 }
 
+/// Default timeout for a CUDA engine load, long enough for the one-time kernel compilation on older GPUs.
+const DEFAULT_CUDA_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+const CUDA_LOAD_TIMEOUT_ERROR: &str = "The graphics card did not finish loading the engine in time. Close other programs that use the graphics card, or set the engine to Automatic or CPU.";
+
 /// Configuration overrides and load parameters for `SidecarManager`.
 #[derive(Clone, Default)]
 pub struct SidecarConfig {
@@ -74,6 +79,8 @@ pub struct SidecarConfig {
     pub http_client: Option<Arc<dyn HttpDownloader>>,
     pub language: Option<String>,
     pub initial_prompt: Option<String>,
+    /// Timeout for a CUDA engine load (`None` uses `DEFAULT_CUDA_LOAD_TIMEOUT`, long enough for the one-time kernel compilation on older GPUs).
+    pub cuda_load_timeout: Option<Duration>,
 }
 
 impl std::fmt::Debug for SidecarConfig {
@@ -96,6 +103,7 @@ impl std::fmt::Debug for SidecarConfig {
             .field("http_client", &self.http_client.as_ref().map(|_| ".."))
             .field("language", &self.language)
             .field("initial_prompt", &self.initial_prompt)
+            .field("cuda_load_timeout", &self.cuda_load_timeout)
             .finish()
     }
 }
@@ -409,17 +417,8 @@ impl SidecarManager {
             cancel.store(true, Ordering::SeqCst);
         }
 
-        if let Some(mut proc) = proc {
-            drop(proc.stdin.take());
-            let _ = proc.child.kill();
-            let _ = proc.child.wait();
-            drop(proc.job);
-            if let Some(handle) = proc.reader_handle.take() {
-                let _ = handle.join();
-            }
-            if let Some(handle) = proc.stderr_handle.take() {
-                let _ = handle.join();
-            }
+        if let Some(proc) = proc {
+            Self::stop_active_process(proc);
         }
 
         inner.sink.emit_status(status);
@@ -462,6 +461,70 @@ impl SidecarManager {
         }
     }
 
+    fn stop_active_process(mut proc: ActiveProcess) {
+        drop(proc.stdin.take());
+        let _ = proc.child.kill();
+        let _ = proc.child.wait();
+        drop(proc.job);
+        let current_tid = std::thread::current().id();
+        if let Some(handle) = proc
+            .reader_handle
+            .take()
+            .filter(|h| h.thread().id() != current_tid)
+        {
+            let _ = handle.join();
+        }
+        if let Some(handle) = proc
+            .stderr_handle
+            .take()
+            .filter(|h| h.thread().id() != current_tid)
+        {
+            let _ = handle.join();
+        }
+    }
+
+    /// Kills a process that stopped responding and waits for its exit on another thread:
+    /// a hung graphics driver can keep a killed process from exiting.
+    fn stop_hung_process(mut proc: ActiveProcess) {
+        let _ = proc.child.kill();
+        let _ = std::thread::Builder::new()
+            .name("wk-sidecar-reaper".to_string())
+            .spawn(move || Self::stop_active_process(proc));
+    }
+
+    fn try_begin_cpu_fallback_locked(
+        guard: &mut ManagerState,
+        my_gen: u64,
+        failed_engine: EngineKind,
+    ) -> Option<(u64, Option<ActiveProcess>)> {
+        if guard.generation != my_gen
+            || failed_engine != EngineKind::Cuda
+            || !guard.allow_fallback
+            || !guard.device.trim().eq_ignore_ascii_case("auto")
+        {
+            return None;
+        }
+        guard.cuda_failed = true;
+        guard.allow_fallback = false;
+        guard.active_engine = EngineKind::Cpu;
+        guard.generation = guard.generation.wrapping_add(1);
+        Some((guard.generation, guard.active.take()))
+    }
+
+    fn finish_cpu_fallback(
+        inner: &Arc<SidecarInner>,
+        stale_proc: Option<ActiveProcess>,
+        reason: &str,
+    ) {
+        let log_line = format!("{reason}; falling back to CPU engine");
+        eprintln!("[whisperkey] {log_line}");
+        inner.sink.log_stderr(&log_line);
+
+        if let Some(proc) = stale_proc {
+            Self::stop_active_process(proc);
+        }
+    }
+
     fn try_begin_cpu_fallback(
         inner: &Arc<SidecarInner>,
         my_gen: u64,
@@ -470,36 +533,9 @@ impl SidecarManager {
     ) -> Option<u64> {
         let (fallback_gen, stale_proc) = {
             let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
-            if guard.generation != my_gen
-                || failed_engine != EngineKind::Cuda
-                || !guard.allow_fallback
-                || !guard.device.trim().eq_ignore_ascii_case("auto")
-            {
-                return None;
-            }
-            guard.cuda_failed = true;
-            guard.allow_fallback = false;
-            guard.active_engine = EngineKind::Cpu;
-            guard.generation = guard.generation.wrapping_add(1);
-            (guard.generation, guard.active.take())
+            Self::try_begin_cpu_fallback_locked(&mut guard, my_gen, failed_engine)?
         };
-
-        let log_line = format!("{reason}; falling back to CPU engine");
-        eprintln!("[whisperkey] {log_line}");
-        inner.sink.log_stderr(&log_line);
-
-        if let Some(mut proc) = stale_proc {
-            drop(proc.stdin.take());
-            let _ = proc.child.kill();
-            let _ = proc.child.wait();
-            drop(proc.job);
-            // Drop reader_handle without joining in case fallback was triggered from reader_loop.
-            drop(proc.reader_handle.take());
-            if let Some(handle) = proc.stderr_handle.take() {
-                let _ = handle.join();
-            }
-        }
-
+        Self::finish_cpu_fallback(inner, stale_proc, reason);
         Some(fallback_gen)
     }
 
@@ -735,8 +771,93 @@ impl SidecarManager {
             reader_handle: Some(reader_handle),
             stderr_handle: Some(stderr_handle),
         });
+        drop(guard);
+
+        if engine == EngineKind::Cuda {
+            let timeout = inner
+                .config
+                .cuda_load_timeout
+                .unwrap_or(DEFAULT_CUDA_LOAD_TIMEOUT);
+            Self::spawn_load_timeout_thread(Arc::downgrade(inner), my_gen, timeout);
+        }
 
         Ok(())
+    }
+
+    fn spawn_load_timeout_thread(
+        weak: Weak<SidecarInner>,
+        my_gen: u64,
+        timeout: Duration,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name("wk-sidecar-load-timeout".to_string())
+            .spawn(move || {
+                std::thread::sleep(timeout);
+                Self::on_cuda_load_timeout(weak, my_gen, timeout);
+            })
+            .expect("failed to spawn sidecar load timeout thread");
+    }
+
+    fn on_cuda_load_timeout(weak: Weak<SidecarInner>, my_gen: u64, timeout: Duration) {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+
+        enum TimeoutAction {
+            Ignore,
+            Fallback {
+                fallback_gen: u64,
+                stale_proc: Option<ActiveProcess>,
+            },
+            Error {
+                stale_proc: Option<ActiveProcess>,
+                status: EngineStatus,
+            },
+        }
+
+        let action = {
+            let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            if guard.generation != my_gen || !matches!(guard.sm.state(), EngineState::Loading) {
+                TimeoutAction::Ignore
+            } else if let Some((fallback_gen, stale_proc)) =
+                Self::try_begin_cpu_fallback_locked(&mut guard, my_gen, EngineKind::Cuda)
+            {
+                TimeoutAction::Fallback {
+                    fallback_gen,
+                    stale_proc,
+                }
+            } else {
+                guard.generation = guard.generation.wrapping_add(1);
+                let stale_proc = guard.active.take();
+                guard.sm.on_spawn_error(CUDA_LOAD_TIMEOUT_ERROR.to_string());
+                let status = guard.sm.status_payload();
+                TimeoutAction::Error { stale_proc, status }
+            }
+        };
+
+        match action {
+            TimeoutAction::Ignore => {}
+            TimeoutAction::Fallback {
+                fallback_gen,
+                stale_proc,
+            } => {
+                let reason = format!(
+                    "CUDA sidecar did not finish loading in {} s",
+                    timeout.as_secs()
+                );
+                if let Some(proc) = stale_proc {
+                    Self::stop_hung_process(proc);
+                }
+                Self::finish_cpu_fallback(&inner, None, &reason);
+                let _ = Self::spawn_and_load(&inner, fallback_gen, EngineKind::Cpu);
+            }
+            TimeoutAction::Error { stale_proc, status } => {
+                inner.sink.emit_status(status);
+                if let Some(proc) = stale_proc {
+                    Self::stop_hung_process(proc);
+                }
+            }
+        }
     }
 
     fn record_spawn_error(inner: &Arc<SidecarInner>, my_gen: u64, message: String) {
