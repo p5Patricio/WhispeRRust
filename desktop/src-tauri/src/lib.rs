@@ -495,7 +495,7 @@ pub(crate) async fn stop_active_recording_if_needed(app: &AppHandle) -> Result<(
     Ok(())
 }
 
-/// Loads the inference engine via the managed [`SidecarManager`].
+/// Loads the inference engine via the managed [`SidecarManager`]. Loading from the stopped state (including leaving Game Mode) retries CUDA after an earlier failure.
 pub(crate) async fn load_engine(app: &AppHandle) -> Result<(), String> {
     let manager = app
         .try_state::<SidecarManager>()
@@ -507,7 +507,7 @@ pub(crate) async fn load_engine(app: &AppHandle) -> Result<(), String> {
             manager.update_runtime_config(model_name, model_device, language, initial_prompt);
         }
     }
-    manager.engine_load_async().await
+    manager.game_mode_off_async().await
 }
 
 /// Enables Game Mode by stopping any active recording and unloading the sidecar.

@@ -129,6 +129,21 @@ impl RecordingSink {
         }
     }
 
+    /// Asserts an exact stderr line count. Stderr is drained on its own thread, so lines may
+    /// arrive after the status event that a test waited for.
+    #[track_caller]
+    fn assert_stderr_count(&self, needle: &str, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.count_stderr_containing(needle) < expected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            self.count_stderr_containing(needle),
+            expected,
+            "stderr lines containing {needle:?}"
+        );
+    }
+
     fn wait_for_stderr_contains(&self, needle: &str, timeout: Duration) -> String {
         let deadline = Instant::now() + timeout;
         let mut guard = self.events.lock().unwrap();
@@ -730,7 +745,7 @@ fn auto_falls_back_to_cpu_after_spawn_failure_without_error_status() {
         "fallback must not emit an intermediate error status: {:?}",
         sink.statuses()
     );
-    assert_eq!(sink.count_stderr_containing("tag=cpu"), 1);
+    sink.assert_stderr_count("tag=cpu", 1);
     assert!(sink.count_stderr_containing("falling back to CPU engine") >= 1);
 }
 
@@ -750,8 +765,8 @@ fn auto_falls_back_to_cpu_after_early_exit_without_error_status() {
         "fallback must not emit an intermediate error status: {:?}",
         sink.statuses()
     );
-    assert_eq!(sink.count_stderr_containing("tag=cuda"), 1);
-    assert_eq!(sink.count_stderr_containing("tag=cpu"), 1);
+    sink.assert_stderr_count("tag=cuda", 1);
+    sink.assert_stderr_count("tag=cpu", 1);
 }
 
 #[test]
@@ -770,8 +785,8 @@ fn auto_falls_back_to_cpu_after_load_error_without_error_status() {
         "fallback must not emit an intermediate error status: {:?}",
         sink.statuses()
     );
-    assert_eq!(sink.count_stderr_containing("tag=cuda"), 1);
-    assert_eq!(sink.count_stderr_containing("tag=cpu"), 1);
+    sink.assert_stderr_count("tag=cuda", 1);
+    sink.assert_stderr_count("tag=cpu", 1);
 }
 
 #[test]
@@ -785,8 +800,8 @@ fn auto_fallback_tries_cpu_once_and_errors_when_cpu_also_fails() {
     manager.engine_load().expect("engine_load spawn should succeed");
     let err = sink.wait_for_status("error", Duration::from_secs(5));
     assert_eq!(err.state, "error");
-    assert_eq!(sink.count_stderr_containing("tag=cuda"), 1);
-    assert_eq!(sink.count_stderr_containing("tag=cpu"), 1);
+    sink.assert_stderr_count("tag=cuda", 1);
+    sink.assert_stderr_count("tag=cpu", 1);
 }
 
 #[test]
@@ -801,7 +816,7 @@ fn explicit_cuda_does_not_fall_back_on_spawn_failure_or_load_error() {
         sink_spawn.wait_for_status("error", Duration::from_secs(5)).state,
         "error"
     );
-    assert_eq!(sink_spawn.count_stderr_containing("tag=cpu"), 0);
+    sink_spawn.assert_stderr_count("tag=cpu", 0);
 
     // Load error.
     let sink_load = RecordingSink::new();
@@ -814,8 +829,8 @@ fn explicit_cuda_does_not_fall_back_on_spawn_failure_or_load_error() {
         sink_load.wait_for_status("error", Duration::from_secs(5)).state,
         "error"
     );
-    assert_eq!(sink_load.count_stderr_containing("tag=cuda"), 1);
-    assert_eq!(sink_load.count_stderr_containing("tag=cpu"), 0);
+    sink_load.assert_stderr_count("tag=cuda", 1);
+    sink_load.assert_stderr_count("tag=cpu", 0);
 }
 
 #[test]
@@ -836,8 +851,8 @@ fn crash_after_ready_restarts_same_cuda_engine_without_cpu_fallback() {
 
     let second_ready = sink.wait_for_status_count("ready", 2, Duration::from_secs(5));
     assert_eq!(second_ready.gpu, Some(true));
-    assert_eq!(sink.count_stderr_containing("tag=cuda"), 2);
-    assert_eq!(sink.count_stderr_containing("tag=cpu"), 0);
+    sink.assert_stderr_count("tag=cuda", 2);
+    sink.assert_stderr_count("tag=cpu", 0);
 }
 
 #[test]
@@ -855,8 +870,8 @@ fn cuda_failure_is_remembered_for_session_and_cleared_when_device_changes() {
             .gpu,
         Some(false)
     );
-    assert_eq!(sink.count_stderr_containing("tag=cuda"), 1);
-    assert_eq!(sink.count_stderr_containing("tag=cpu"), 1);
+    sink.assert_stderr_count("tag=cuda", 1);
+    sink.assert_stderr_count("tag=cpu", 1);
 
     // Subsequent load remembers failure and goes straight to CPU.
     manager.game_mode_on().expect("game_mode_on should succeed");
@@ -866,8 +881,8 @@ fn cuda_failure_is_remembered_for_session_and_cleared_when_device_changes() {
             .gpu,
         Some(false)
     );
-    assert_eq!(sink.count_stderr_containing("tag=cuda"), 1);
-    assert_eq!(sink.count_stderr_containing("tag=cpu"), 2);
+    sink.assert_stderr_count("tag=cuda", 1);
+    sink.assert_stderr_count("tag=cpu", 2);
 
     // Changing model.device clears session failure memory so CUDA is tried again.
     manager.update_runtime_config("auto".to_string(), "cuda".to_string(), None, None);
@@ -879,8 +894,122 @@ fn cuda_failure_is_remembered_for_session_and_cleared_when_device_changes() {
             .gpu,
         Some(false)
     );
-    assert_eq!(sink.count_stderr_containing("tag=cuda"), 2);
-    assert_eq!(sink.count_stderr_containing("tag=cpu"), 3);
+    sink.assert_stderr_count("tag=cuda", 2);
+    sink.assert_stderr_count("tag=cpu", 3);
+}
+
+#[test]
+fn game_mode_off_clears_cuda_failure_only_when_leaving_game_mode() {
+    let sink = RecordingSink::new();
+    let manager = SidecarManager::with_config(
+        sink.clone(),
+        dual_engine_config("auto", true, "load-error", "normal"),
+    );
+
+    // First load falls back CUDA -> CPU and remembers the failure.
+    manager.engine_load().expect("first load should succeed");
+    assert_eq!(
+        sink.wait_for_status_count("ready", 1, Duration::from_secs(5))
+            .gpu,
+        Some(false)
+    );
+    assert!(manager.will_use_cpu());
+    sink.assert_stderr_count("tag=cuda", 1);
+    sink.assert_stderr_count("tag=cpu", 1);
+
+    // Calling game_mode_off while already ready does not clear cuda_failed.
+    manager
+        .game_mode_off()
+        .expect("game_mode_off while ready should be a no-op");
+    assert!(manager.will_use_cpu());
+    sink.assert_stderr_count("tag=cuda", 1);
+    sink.assert_stderr_count("tag=cpu", 1);
+
+    // Turning Game Mode on keeps cuda_failed until Game Mode is turned off.
+    manager.game_mode_on().expect("game_mode_on should succeed");
+    assert!(manager.will_use_cpu());
+
+    // Turning Game Mode off clears cuda_failed and retries CUDA once before falling back to CPU.
+    manager
+        .game_mode_off()
+        .expect("game_mode_off from stopped should succeed");
+    assert_eq!(
+        sink.wait_for_status_count("ready", 2, Duration::from_secs(5))
+            .gpu,
+        Some(false)
+    );
+    assert!(
+        !sink.statuses().iter().any(|s| s.state == "error"),
+        "fallback must not emit an intermediate error status: {:?}",
+        sink.statuses()
+    );
+    sink.assert_stderr_count("tag=cuda", 2);
+    sink.assert_stderr_count("tag=cpu", 2);
+}
+
+#[test]
+fn crash_after_ready_falls_back_to_cpu_when_restarted_cuda_fails_for_auto_only() {
+    // Sub-case A: auto falls back to CPU once when the restarted CUDA load fails before ready.
+    let tmp_auto = tempfile::tempdir().unwrap();
+    let marker_auto = tmp_auto.path().join("cuda-seen");
+    let sink_auto = RecordingSink::new();
+    let mut cfg_auto = dual_engine_config(
+        "auto",
+        true,
+        "crash-on-transcribe-then-crash-load",
+        "normal",
+    );
+    cfg_auto
+        .extra_args
+        .push(format!("--marker={}", marker_auto.display()));
+    let mgr_auto = SidecarManager::with_config(sink_auto.clone(), cfg_auto);
+
+    mgr_auto.engine_load().expect("engine_load should succeed");
+    let first_ready = sink_auto.wait_for_status_count("ready", 1, Duration::from_secs(5));
+    assert_eq!(first_ready.gpu, Some(true));
+
+    mgr_auto
+        .transcribe_chunk(1, &[0.1, -0.1], 16_000, true)
+        .expect("transcribe_chunk should succeed");
+
+    let second_ready = sink_auto.wait_for_status_count("ready", 2, Duration::from_secs(5));
+    assert_eq!(second_ready.gpu, Some(false));
+    assert!(
+        !sink_auto.statuses().iter().any(|s| s.state == "error"),
+        "fallback must not emit an intermediate error status: {:?}",
+        sink_auto.statuses()
+    );
+    sink_auto.assert_stderr_count("tag=cuda", 2);
+    sink_auto.assert_stderr_count("tag=cpu", 1);
+    assert!(mgr_auto.will_use_cpu());
+
+    // Sub-case B: explicit cuda never falls back to CPU when the restarted CUDA load fails.
+    let tmp_cuda = tempfile::tempdir().unwrap();
+    let marker_cuda = tmp_cuda.path().join("cuda-seen");
+    let sink_cuda = RecordingSink::new();
+    let mut cfg_cuda = dual_engine_config(
+        "cuda",
+        true,
+        "crash-on-transcribe-then-crash-load",
+        "normal",
+    );
+    cfg_cuda
+        .extra_args
+        .push(format!("--marker={}", marker_cuda.display()));
+    let mgr_cuda = SidecarManager::with_config(sink_cuda.clone(), cfg_cuda);
+
+    mgr_cuda.engine_load().expect("engine_load should succeed");
+    let cuda_ready = sink_cuda.wait_for_status_count("ready", 1, Duration::from_secs(5));
+    assert_eq!(cuda_ready.gpu, Some(true));
+
+    mgr_cuda
+        .transcribe_chunk(1, &[0.1, -0.1], 16_000, true)
+        .expect("transcribe_chunk should succeed");
+
+    let err = sink_cuda.wait_for_status("error", Duration::from_secs(5));
+    assert_eq!(err.state, "error");
+    sink_cuda.assert_stderr_count("tag=cuda", 2);
+    sink_cuda.assert_stderr_count("tag=cpu", 0);
 }
 
 #[test]

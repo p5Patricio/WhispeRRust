@@ -1,6 +1,7 @@
 //! Minimal fake inference sidecar used by integration tests.
 
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
@@ -39,6 +40,9 @@ fn main() {
     let tag = args
         .iter()
         .find_map(|arg| arg.strip_prefix("--tag=").map(str::to_string));
+    let marker = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--marker=").map(PathBuf::from));
 
     if let Some(label) = tag {
         eprintln!("fake_sidecar tag={label}");
@@ -62,6 +66,15 @@ fn main() {
             if mode == "crash" {
                 eprintln!("fake_sidecar simulated crash on load");
                 std::process::exit(42);
+            }
+            if mode == "crash-on-transcribe-then-crash-load" {
+                if let Some(ref path) = marker {
+                    if path.exists() {
+                        eprintln!("fake_sidecar simulated crash on load");
+                        std::process::exit(42);
+                    }
+                    let _ = std::fs::write(path, b"1");
+                }
             }
             if mode == "load-error" {
                 let _ = writeln!(
@@ -90,7 +103,7 @@ fn main() {
                 return;
             }
         } else if line.contains("\"type\":\"transcribe\"") {
-            if mode == "crash-on-transcribe" {
+            if mode == "crash-on-transcribe" || mode == "crash-on-transcribe-then-crash-load" {
                 eprintln!("fake_sidecar simulated crash on transcribe");
                 std::process::exit(42);
             }

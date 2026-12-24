@@ -336,6 +336,13 @@ impl SidecarManager {
     }
 
     fn engine_load_inner(inner: &Arc<SidecarInner>) -> Result<(), SidecarError> {
+        Self::load_engine_inner(inner, false)
+    }
+
+    fn load_engine_inner(
+        inner: &Arc<SidecarInner>,
+        clear_cuda_failed: bool,
+    ) -> Result<(), SidecarError> {
         let driver: Arc<dyn CudaDriverChecker> = inner
             .config
             .cuda_driver_checker
@@ -343,16 +350,20 @@ impl SidecarManager {
             .unwrap_or_else(|| Arc::new(SystemCudaDriverChecker));
         let (device_snapshot, cuda_failed_snapshot) = {
             let guard = inner.state.lock().expect("sidecar state mutex poisoned");
-            (guard.device.clone(), guard.cuda_failed)
+            (guard.device.clone(), guard.cuda_failed && !clear_cuda_failed)
         };
         let predicted_engine =
             select_engine_kind(&device_snapshot, cuda_failed_snapshot, driver.as_ref());
 
         let (action, generation, engine, status) = {
             let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            let was_stopped = matches!(guard.sm.state(), EngineState::Stopped);
             let action = guard.sm.request_load();
             let mut engine = predicted_engine;
             if action == TransitionAction::SpawnAndLoad {
+                if clear_cuda_failed && was_stopped {
+                    guard.cuda_failed = false;
+                }
                 if !guard
                     .device
                     .trim()
@@ -416,7 +427,7 @@ impl SidecarManager {
     }
 
     fn game_mode_off_inner(inner: &Arc<SidecarInner>) -> Result<(), SidecarError> {
-        Self::engine_load_inner(inner)
+        Self::load_engine_inner(inner, true)
     }
 
     fn resolve_binary_and_args(
@@ -905,6 +916,8 @@ impl SidecarManager {
             let action = guard.sm.on_unexpected_exit(Instant::now(), reason);
             if action == TransitionAction::Restart {
                 guard.generation = guard.generation.wrapping_add(1);
+                guard.allow_fallback = guard.device.trim().eq_ignore_ascii_case("auto")
+                    && my_engine == EngineKind::Cuda;
             }
             (action, guard.generation, guard.sm.status_payload())
         };
