@@ -13,10 +13,13 @@ use wk_protocol::{encode_samples, read_message, write_message, ProtocolError, Re
 
 use crate::job::JobObject;
 use crate::models::{
-    ensure_model_with, DownloadEventKind, HttpDownloader, ModelError, NvidiaSmiVramDetector,
-    UreqDownloader, VramDetector,
+    ensure_model_with_bundled, DownloadEventKind, HttpDownloader, ModelError,
+    NvidiaSmiVramDetector, UreqDownloader, VramDetector,
 };
-use crate::resolver::{default_home_dir, resolve_sidecar_path};
+use crate::resolver::{
+    default_exe_dir, default_home_dir, resolve_sidecar_path_for, select_engine_kind,
+    CudaDriverChecker, EngineKind, SystemCudaDriverChecker,
+};
 use crate::state::{
     AudioLevelEvent, EngineState, EngineStateMachine, EngineStatus, HotkeyErrorEvent,
     ModelDownloadEvent, RecordingEvent, TranscriptEvent, TransitionAction,
@@ -59,9 +62,14 @@ pub trait EventSink: Send + Sync + 'static {
 pub struct SidecarConfig {
     pub binary_path: Option<PathBuf>,
     pub extra_args: Vec<String>,
+    pub cpu_binary_path: Option<PathBuf>,
+    pub cpu_extra_args: Option<Vec<String>>,
     pub model_path: Option<PathBuf>,
     pub model_name: Option<String>,
+    pub device: Option<String>,
     pub models_home_dir: Option<PathBuf>,
+    pub models_exe_dir: Option<PathBuf>,
+    pub cuda_driver_checker: Option<Arc<dyn CudaDriverChecker>>,
     pub vram_detector: Option<Arc<dyn VramDetector>>,
     pub http_client: Option<Arc<dyn HttpDownloader>>,
     pub language: Option<String>,
@@ -73,9 +81,17 @@ impl std::fmt::Debug for SidecarConfig {
         f.debug_struct("SidecarConfig")
             .field("binary_path", &self.binary_path)
             .field("extra_args", &self.extra_args)
+            .field("cpu_binary_path", &self.cpu_binary_path)
+            .field("cpu_extra_args", &self.cpu_extra_args)
             .field("model_path", &self.model_path)
             .field("model_name", &self.model_name)
+            .field("device", &self.device)
             .field("models_home_dir", &self.models_home_dir)
+            .field("models_exe_dir", &self.models_exe_dir)
+            .field(
+                "cuda_driver_checker",
+                &self.cuda_driver_checker.as_ref().map(|_| ".."),
+            )
             .field("vram_detector", &self.vram_detector.as_ref().map(|_| ".."))
             .field("http_client", &self.http_client.as_ref().map(|_| ".."))
             .field("language", &self.language)
@@ -99,6 +115,10 @@ struct ManagerState {
     generation: u64,
     download_cancel: Option<Arc<AtomicBool>>,
     model_name: Option<String>,
+    device: String,
+    cuda_failed: bool,
+    active_engine: EngineKind,
+    allow_fallback: bool,
     language: Option<String>,
     initial_prompt: Option<String>,
 }
@@ -123,6 +143,7 @@ impl SidecarManager {
     /// Creates a `SidecarManager` with explicit configuration overrides.
     pub fn with_config(sink: Arc<dyn EventSink>, config: SidecarConfig) -> Self {
         let model_name = config.model_name.clone();
+        let device = config.device.clone().unwrap_or_else(|| "auto".to_string());
         let language = config.language.clone();
         let initial_prompt = config.initial_prompt.clone();
         Self {
@@ -135,6 +156,10 @@ impl SidecarManager {
                     generation: 0,
                     download_cancel: None,
                     model_name,
+                    device,
+                    cuda_failed: false,
+                    active_engine: EngineKind::Cpu,
+                    allow_fallback: false,
                     language,
                     initial_prompt,
                 }),
@@ -142,10 +167,12 @@ impl SidecarManager {
         }
     }
 
-    /// Updates mutable model and transcription settings for subsequent engine loads.
+    /// Updates mutable model, device, and transcription settings for subsequent engine loads.
+    /// Changing `device` clears any remembered CUDA load failure for the session.
     pub fn update_runtime_config(
         &self,
         model_name: String,
+        device: String,
         language: Option<String>,
         initial_prompt: Option<String>,
     ) {
@@ -155,8 +182,34 @@ impl SidecarManager {
             .lock()
             .expect("sidecar state mutex poisoned");
         guard.model_name = Some(model_name);
+        if !guard.device.trim().eq_ignore_ascii_case(device.trim()) {
+            guard.device = device;
+            guard.cuda_failed = false;
+        }
         guard.language = language;
         guard.initial_prompt = initial_prompt;
+    }
+
+    /// Returns a snapshot of `(device, cuda_failed, driver_checker)` without holding the state lock during I/O.
+    pub fn engine_selection_inputs(&self) -> (String, bool, Arc<dyn CudaDriverChecker>) {
+        let guard = self
+            .inner
+            .state
+            .lock()
+            .expect("sidecar state mutex poisoned");
+        let driver = self
+            .inner
+            .config
+            .cuda_driver_checker
+            .clone()
+            .unwrap_or_else(|| Arc::new(SystemCudaDriverChecker));
+        (guard.device.clone(), guard.cuda_failed, driver)
+    }
+
+    /// Returns `true` when the next engine load would select the CPU binary.
+    pub fn will_use_cpu(&self) -> bool {
+        let (device, cuda_failed, driver) = self.engine_selection_inputs();
+        select_engine_kind(&device, cuda_failed, driver.as_ref()) == EngineKind::Cpu
     }
 
     /// Returns a snapshot of the current engine status.
@@ -283,13 +336,42 @@ impl SidecarManager {
     }
 
     fn engine_load_inner(inner: &Arc<SidecarInner>) -> Result<(), SidecarError> {
-        let (action, generation, status) = {
+        let driver: Arc<dyn CudaDriverChecker> = inner
+            .config
+            .cuda_driver_checker
+            .clone()
+            .unwrap_or_else(|| Arc::new(SystemCudaDriverChecker));
+        let (device_snapshot, cuda_failed_snapshot) = {
+            let guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            (guard.device.clone(), guard.cuda_failed)
+        };
+        let predicted_engine =
+            select_engine_kind(&device_snapshot, cuda_failed_snapshot, driver.as_ref());
+
+        let (action, generation, engine, status) = {
             let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
             let action = guard.sm.request_load();
+            let mut engine = predicted_engine;
             if action == TransitionAction::SpawnAndLoad {
+                if !guard
+                    .device
+                    .trim()
+                    .eq_ignore_ascii_case(device_snapshot.trim())
+                    || guard.cuda_failed != cuda_failed_snapshot
+                {
+                    engine = match guard.device.trim().to_ascii_lowercase().as_str() {
+                        "cpu" => EngineKind::Cpu,
+                        "cuda" => EngineKind::Cuda,
+                        _ if guard.cuda_failed => EngineKind::Cpu,
+                        _ => predicted_engine,
+                    };
+                }
                 guard.generation = guard.generation.wrapping_add(1);
+                guard.active_engine = engine;
+                guard.allow_fallback =
+                    guard.device.trim().eq_ignore_ascii_case("auto") && engine == EngineKind::Cuda;
             }
-            (action, guard.generation, guard.sm.status_payload())
+            (action, guard.generation, engine, guard.sm.status_payload())
         };
 
         if action != TransitionAction::SpawnAndLoad {
@@ -297,7 +379,7 @@ impl SidecarManager {
         }
 
         inner.sink.emit_status(status);
-        Self::spawn_and_load(inner, generation)
+        Self::spawn_and_load(inner, generation, engine)
     }
 
     fn game_mode_on_inner(inner: &Arc<SidecarInner>) -> Result<(), SidecarError> {
@@ -337,9 +419,96 @@ impl SidecarManager {
         Self::engine_load_inner(inner)
     }
 
-    fn spawn_and_load(inner: &Arc<SidecarInner>, my_gen: u64) -> Result<(), SidecarError> {
-        let outcome = Self::try_spawn_and_send_load(inner, my_gen);
+    fn resolve_binary_and_args(
+        inner: &SidecarInner,
+        engine: EngineKind,
+    ) -> Result<(PathBuf, Vec<String>), SidecarError> {
+        match engine {
+            EngineKind::Cuda => {
+                let bin_path = match &inner.config.binary_path {
+                    Some(path) => path.clone(),
+                    None => resolve_sidecar_path_for(EngineKind::Cuda)
+                        .map_err(|searched| SidecarError::BinaryNotFound { searched })?,
+                };
+                Ok((bin_path, inner.config.extra_args.clone()))
+            }
+            EngineKind::Cpu => {
+                let bin_path = match &inner.config.cpu_binary_path {
+                    Some(path) => path.clone(),
+                    None => match &inner.config.binary_path {
+                        Some(path) => path.clone(),
+                        None => resolve_sidecar_path_for(EngineKind::Cpu)
+                            .map_err(|searched| SidecarError::BinaryNotFound { searched })?,
+                    },
+                };
+                let args = inner
+                    .config
+                    .cpu_extra_args
+                    .clone()
+                    .unwrap_or_else(|| inner.config.extra_args.clone());
+                Ok((bin_path, args))
+            }
+        }
+    }
+
+    fn try_begin_cpu_fallback(
+        inner: &Arc<SidecarInner>,
+        my_gen: u64,
+        failed_engine: EngineKind,
+        reason: &str,
+    ) -> Option<u64> {
+        let (fallback_gen, stale_proc) = {
+            let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            if guard.generation != my_gen
+                || failed_engine != EngineKind::Cuda
+                || !guard.allow_fallback
+                || !guard.device.trim().eq_ignore_ascii_case("auto")
+            {
+                return None;
+            }
+            guard.cuda_failed = true;
+            guard.allow_fallback = false;
+            guard.active_engine = EngineKind::Cpu;
+            guard.generation = guard.generation.wrapping_add(1);
+            (guard.generation, guard.active.take())
+        };
+
+        let log_line = format!("{reason}; falling back to CPU engine");
+        eprintln!("[whisperkey] {log_line}");
+        inner.sink.log_stderr(&log_line);
+
+        if let Some(mut proc) = stale_proc {
+            drop(proc.stdin.take());
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
+            drop(proc.job);
+            // Drop reader_handle without joining in case fallback was triggered from reader_loop.
+            drop(proc.reader_handle.take());
+            if let Some(handle) = proc.stderr_handle.take() {
+                let _ = handle.join();
+            }
+        }
+
+        Some(fallback_gen)
+    }
+
+    fn spawn_and_load(
+        inner: &Arc<SidecarInner>,
+        my_gen: u64,
+        engine: EngineKind,
+    ) -> Result<(), SidecarError> {
+        let outcome = Self::try_spawn_and_send_load(inner, my_gen, engine);
         if let Err(ref err) = outcome {
+            if !matches!(err, SidecarError::Model(_)) {
+                if let Some(fallback_gen) = Self::try_begin_cpu_fallback(
+                    inner,
+                    my_gen,
+                    engine,
+                    &format!("CUDA sidecar failed to start: {err}"),
+                ) {
+                    return Self::spawn_and_load(inner, fallback_gen, EngineKind::Cpu);
+                }
+            }
             Self::record_spawn_error(inner, my_gen, err.to_string());
         }
         outcome
@@ -348,11 +517,9 @@ impl SidecarManager {
     fn try_spawn_and_send_load(
         inner: &Arc<SidecarInner>,
         my_gen: u64,
+        engine: EngineKind,
     ) -> Result<(), SidecarError> {
-        let bin_path = match &inner.config.binary_path {
-            Some(path) => path.clone(),
-            None => resolve_sidecar_path().map_err(|searched| SidecarError::BinaryNotFound { searched })?,
-        };
+        let (bin_path, args) = Self::resolve_binary_and_args(inner, engine)?;
 
         let model_path = if let Some(path) = &inner.config.model_path {
             path.clone()
@@ -376,6 +543,7 @@ impl SidecarManager {
                 .models_home_dir
                 .clone()
                 .unwrap_or_else(default_home_dir);
+            let exe_dir = inner.config.models_exe_dir.clone().or_else(default_exe_dir);
             let vram: Arc<dyn VramDetector> = inner
                 .config
                 .vram_detector
@@ -387,9 +555,11 @@ impl SidecarManager {
                 .clone()
                 .unwrap_or_else(|| Arc::new(UreqDownloader));
 
-            let ensure_res = ensure_model_with(
+            let ensure_res = ensure_model_with_bundled(
                 &home_dir,
+                exe_dir.as_deref(),
                 &configured_model,
+                engine == EngineKind::Cpu,
                 vram.as_ref(),
                 http.as_ref(),
                 cancel.as_ref(),
@@ -457,10 +627,17 @@ impl SidecarManager {
             }
         };
 
+        {
+            let guard = inner.state.lock().expect("sidecar state mutex poisoned");
+            if guard.generation != my_gen {
+                return Ok(());
+            }
+        }
+
         let job = JobObject::new_kill_on_close().map_err(SidecarError::JobObjectFailed)?;
 
         let mut cmd = Command::new(&bin_path);
-        cmd.args(&inner.config.extra_args)
+        cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -539,7 +716,7 @@ impl SidecarManager {
             return Ok(());
         }
 
-        let reader_handle = Self::spawn_reader_thread(Arc::clone(inner), my_gen, stdout);
+        let reader_handle = Self::spawn_reader_thread(Arc::clone(inner), my_gen, engine, stdout);
         guard.active = Some(ActiveProcess {
             child,
             stdin: Some(stdin),
@@ -581,15 +758,21 @@ impl SidecarManager {
     fn spawn_reader_thread(
         inner: Arc<SidecarInner>,
         my_gen: u64,
+        engine: EngineKind,
         stdout: ChildStdout,
     ) -> JoinHandle<()> {
         std::thread::Builder::new()
             .name("wk-sidecar-reader".to_string())
-            .spawn(move || Self::reader_loop(inner, my_gen, stdout))
+            .spawn(move || Self::reader_loop(inner, my_gen, engine, stdout))
             .expect("failed to spawn sidecar reader thread")
     }
 
-    fn reader_loop(inner: Arc<SidecarInner>, my_gen: u64, stdout: ChildStdout) {
+    fn reader_loop(
+        inner: Arc<SidecarInner>,
+        my_gen: u64,
+        my_engine: EngineKind,
+        stdout: ChildStdout,
+    ) {
         let mut reader = BufReader::new(stdout);
         let mut exit_reason: Option<String> = None;
 
@@ -601,6 +784,7 @@ impl SidecarManager {
                         if guard.generation != my_gen {
                             return;
                         }
+                        guard.allow_fallback = false;
                         if guard.sm.on_ready(model, gpu) == TransitionAction::EmitStatus {
                             Some(guard.sm.status_payload())
                         } else {
@@ -631,6 +815,15 @@ impl SidecarManager {
                     });
                 }
                 Ok(Some(Response::Error { id, message })) => {
+                    if let Some(fallback_gen) = Self::try_begin_cpu_fallback(
+                        &inner,
+                        my_gen,
+                        my_engine,
+                        &format!("CUDA sidecar load error: {message}"),
+                    ) {
+                        let _ = Self::spawn_and_load(&inner, fallback_gen, EngineKind::Cpu);
+                        return;
+                    }
                     let (emit, chunk_err) = {
                         let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
                         if guard.generation != my_gen {
@@ -694,6 +887,16 @@ impl SidecarManager {
             },
         };
 
+        if let Some(fallback_gen) = Self::try_begin_cpu_fallback(
+            &inner,
+            my_gen,
+            my_engine,
+            &format!("CUDA sidecar exited before ready: {reason}"),
+        ) {
+            let _ = Self::spawn_and_load(&inner, fallback_gen, EngineKind::Cpu);
+            return;
+        }
+
         let (action, next_gen, status) = {
             let mut guard = inner.state.lock().expect("sidecar state mutex poisoned");
             if guard.generation != my_gen {
@@ -709,7 +912,7 @@ impl SidecarManager {
         match action {
             TransitionAction::Restart => {
                 inner.sink.emit_status(status);
-                let _ = Self::spawn_and_load(&inner, next_gen);
+                let _ = Self::spawn_and_load(&inner, next_gen, my_engine);
             }
             TransitionAction::EmitStatus => {
                 inner.sink.emit_status(status);

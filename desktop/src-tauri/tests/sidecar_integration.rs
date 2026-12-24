@@ -104,6 +104,64 @@ impl RecordingSink {
     fn downloads(&self) -> Vec<ModelDownloadEvent> {
         self.events.lock().unwrap().downloads.clone()
     }
+
+    fn wait_for_status_count(&self, target_state: &str, min_count: usize, timeout: Duration) -> EngineStatus {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.events.lock().unwrap();
+        loop {
+            let matches: Vec<&EngineStatus> = guard
+                .statuses
+                .iter()
+                .filter(|s| s.state == target_state)
+                .collect();
+            if matches.len() >= min_count {
+                return (*matches.last().unwrap()).clone();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "timed out waiting for {min_count}x '{target_state}'; observed: {:?}, stderr={:?}",
+                    guard.statuses, guard.stderr_lines
+                );
+            }
+            let (next, _) = self.cv.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+        }
+    }
+
+    fn wait_for_stderr_contains(&self, needle: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.events.lock().unwrap();
+        loop {
+            if let Some(found) = guard
+                .stderr_lines
+                .iter()
+                .find(|line| line.contains(needle))
+                .cloned()
+            {
+                return found;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "timed out waiting for stderr containing '{needle}'; stderr={:?}",
+                    guard.stderr_lines
+                );
+            }
+            let (next, _) = self.cv.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+        }
+    }
+
+    fn count_stderr_containing(&self, needle: &str) -> usize {
+        self.events
+            .lock()
+            .unwrap()
+            .stderr_lines
+            .iter()
+            .filter(|line| line.contains(needle))
+            .count()
+    }
 }
 
 impl EventSink for RecordingSink {
@@ -598,4 +656,293 @@ fn concurrent_engine_load_requests_start_only_one_download() {
 
     sink.wait_for_status("ready", Duration::from_secs(5));
     assert_eq!(http.calls(), 1);
+}
+
+fn dual_engine_config(
+    device: &str,
+    has_driver: bool,
+    cuda_mode: &str,
+    cpu_mode: &str,
+) -> SidecarConfig {
+    let bin = fake_sidecar_binary();
+    SidecarConfig {
+        binary_path: Some(bin.clone()),
+        extra_args: vec![
+            format!("--mode={cuda_mode}"),
+            "--gpu=true".to_string(),
+            "--tag=cuda".to_string(),
+        ],
+        cpu_binary_path: Some(bin),
+        cpu_extra_args: Some(vec![
+            format!("--mode={cpu_mode}"),
+            "--gpu=false".to_string(),
+            "--tag=cpu".to_string(),
+        ]),
+        model_path: Some(PathBuf::from("fake-model.bin")),
+        device: Some(device.to_string()),
+        cuda_driver_checker: Some(Arc::new(move || has_driver)),
+        ..SidecarConfig::default()
+    }
+}
+
+#[test]
+fn device_selection_picks_cpu_or_cuda_binary_for_all_modes() {
+    let cases = [
+        ("cpu", true, false, "tag=cpu", "tag=cuda"),
+        ("cuda", false, true, "tag=cuda", "tag=cpu"),
+        ("auto", true, true, "tag=cuda", "tag=cpu"),
+        ("auto", false, false, "tag=cpu", "tag=cuda"),
+    ];
+
+    for (device, has_driver, expected_gpu, expected_tag, forbidden_tag) in cases {
+        let sink = RecordingSink::new();
+        let manager = SidecarManager::with_config(
+            sink.clone(),
+            dual_engine_config(device, has_driver, "normal", "normal"),
+        );
+
+        manager.engine_load().expect("engine_load should succeed");
+        let ready = sink.wait_for_status("ready", Duration::from_secs(5));
+        assert_eq!(
+            ready.gpu,
+            Some(expected_gpu),
+            "unexpected gpu flag for device={device}, has_driver={has_driver}"
+        );
+        assert_eq!(sink.count_stderr_containing(expected_tag), 1);
+        assert_eq!(sink.count_stderr_containing(forbidden_tag), 0);
+    }
+}
+
+#[test]
+fn auto_falls_back_to_cpu_after_spawn_failure_without_error_status() {
+    let sink = RecordingSink::new();
+    let mut cfg = dual_engine_config("auto", true, "normal", "normal");
+    cfg.binary_path = Some(PathBuf::from("nonexistent-wk-inference-cuda.exe"));
+    let manager = SidecarManager::with_config(sink.clone(), cfg);
+
+    manager
+        .engine_load()
+        .expect("auto fallback to CPU should succeed after CUDA spawn failure");
+    let ready = sink.wait_for_status("ready", Duration::from_secs(5));
+    assert_eq!(ready.gpu, Some(false));
+    assert!(
+        !sink.statuses().iter().any(|s| s.state == "error"),
+        "fallback must not emit an intermediate error status: {:?}",
+        sink.statuses()
+    );
+    assert_eq!(sink.count_stderr_containing("tag=cpu"), 1);
+    assert!(sink.count_stderr_containing("falling back to CPU engine") >= 1);
+}
+
+#[test]
+fn auto_falls_back_to_cpu_after_early_exit_without_error_status() {
+    let sink = RecordingSink::new();
+    let manager = SidecarManager::with_config(
+        sink.clone(),
+        dual_engine_config("auto", true, "crash", "normal"),
+    );
+
+    manager.engine_load().expect("engine_load should succeed");
+    let ready = sink.wait_for_status("ready", Duration::from_secs(5));
+    assert_eq!(ready.gpu, Some(false));
+    assert!(
+        !sink.statuses().iter().any(|s| s.state == "error"),
+        "fallback must not emit an intermediate error status: {:?}",
+        sink.statuses()
+    );
+    assert_eq!(sink.count_stderr_containing("tag=cuda"), 1);
+    assert_eq!(sink.count_stderr_containing("tag=cpu"), 1);
+}
+
+#[test]
+fn auto_falls_back_to_cpu_after_load_error_without_error_status() {
+    let sink = RecordingSink::new();
+    let manager = SidecarManager::with_config(
+        sink.clone(),
+        dual_engine_config("auto", true, "load-error", "normal"),
+    );
+
+    manager.engine_load().expect("engine_load should succeed");
+    let ready = sink.wait_for_status("ready", Duration::from_secs(5));
+    assert_eq!(ready.gpu, Some(false));
+    assert!(
+        !sink.statuses().iter().any(|s| s.state == "error"),
+        "fallback must not emit an intermediate error status: {:?}",
+        sink.statuses()
+    );
+    assert_eq!(sink.count_stderr_containing("tag=cuda"), 1);
+    assert_eq!(sink.count_stderr_containing("tag=cpu"), 1);
+}
+
+#[test]
+fn auto_fallback_tries_cpu_once_and_errors_when_cpu_also_fails() {
+    let sink = RecordingSink::new();
+    let manager = SidecarManager::with_config(
+        sink.clone(),
+        dual_engine_config("auto", true, "load-error", "load-error"),
+    );
+
+    manager.engine_load().expect("engine_load spawn should succeed");
+    let err = sink.wait_for_status("error", Duration::from_secs(5));
+    assert_eq!(err.state, "error");
+    assert_eq!(sink.count_stderr_containing("tag=cuda"), 1);
+    assert_eq!(sink.count_stderr_containing("tag=cpu"), 1);
+}
+
+#[test]
+fn explicit_cuda_does_not_fall_back_on_spawn_failure_or_load_error() {
+    // Spawn failure.
+    let sink_spawn = RecordingSink::new();
+    let mut cfg_spawn = dual_engine_config("cuda", true, "normal", "normal");
+    cfg_spawn.binary_path = Some(PathBuf::from("nonexistent-wk-inference-cuda.exe"));
+    let mgr_spawn = SidecarManager::with_config(sink_spawn.clone(), cfg_spawn);
+    assert!(mgr_spawn.engine_load().is_err());
+    assert_eq!(
+        sink_spawn.wait_for_status("error", Duration::from_secs(5)).state,
+        "error"
+    );
+    assert_eq!(sink_spawn.count_stderr_containing("tag=cpu"), 0);
+
+    // Load error.
+    let sink_load = RecordingSink::new();
+    let mgr_load = SidecarManager::with_config(
+        sink_load.clone(),
+        dual_engine_config("cuda", true, "load-error", "normal"),
+    );
+    mgr_load.engine_load().expect("spawn should succeed");
+    assert_eq!(
+        sink_load.wait_for_status("error", Duration::from_secs(5)).state,
+        "error"
+    );
+    assert_eq!(sink_load.count_stderr_containing("tag=cuda"), 1);
+    assert_eq!(sink_load.count_stderr_containing("tag=cpu"), 0);
+}
+
+#[test]
+fn crash_after_ready_restarts_same_cuda_engine_without_cpu_fallback() {
+    let sink = RecordingSink::new();
+    let manager = SidecarManager::with_config(
+        sink.clone(),
+        dual_engine_config("auto", true, "crash-on-transcribe", "normal"),
+    );
+
+    manager.engine_load().expect("engine_load should succeed");
+    let first_ready = sink.wait_for_status("ready", Duration::from_secs(5));
+    assert_eq!(first_ready.gpu, Some(true));
+
+    manager
+        .transcribe_chunk(1, &[0.1, -0.1], 16_000, true)
+        .expect("transcribe_chunk should succeed");
+
+    let second_ready = sink.wait_for_status_count("ready", 2, Duration::from_secs(5));
+    assert_eq!(second_ready.gpu, Some(true));
+    assert_eq!(sink.count_stderr_containing("tag=cuda"), 2);
+    assert_eq!(sink.count_stderr_containing("tag=cpu"), 0);
+}
+
+#[test]
+fn cuda_failure_is_remembered_for_session_and_cleared_when_device_changes() {
+    let sink = RecordingSink::new();
+    let manager = SidecarManager::with_config(
+        sink.clone(),
+        dual_engine_config("auto", true, "load-error", "normal"),
+    );
+
+    // First load falls back CUDA -> CPU.
+    manager.engine_load().expect("first load should succeed");
+    assert_eq!(
+        sink.wait_for_status_count("ready", 1, Duration::from_secs(5))
+            .gpu,
+        Some(false)
+    );
+    assert_eq!(sink.count_stderr_containing("tag=cuda"), 1);
+    assert_eq!(sink.count_stderr_containing("tag=cpu"), 1);
+
+    // Subsequent load remembers failure and goes straight to CPU.
+    manager.game_mode_on().expect("game_mode_on should succeed");
+    manager.engine_load().expect("second load should succeed");
+    assert_eq!(
+        sink.wait_for_status_count("ready", 2, Duration::from_secs(5))
+            .gpu,
+        Some(false)
+    );
+    assert_eq!(sink.count_stderr_containing("tag=cuda"), 1);
+    assert_eq!(sink.count_stderr_containing("tag=cpu"), 2);
+
+    // Changing model.device clears session failure memory so CUDA is tried again.
+    manager.update_runtime_config("auto".to_string(), "cuda".to_string(), None, None);
+    manager.update_runtime_config("auto".to_string(), "auto".to_string(), None, None);
+    manager.game_mode_on().expect("game_mode_on should succeed");
+    manager.engine_load().expect("third load should succeed");
+    assert_eq!(
+        sink.wait_for_status_count("ready", 3, Duration::from_secs(5))
+            .gpu,
+        Some(false)
+    );
+    assert_eq!(sink.count_stderr_containing("tag=cuda"), 2);
+    assert_eq!(sink.count_stderr_containing("tag=cpu"), 3);
+}
+
+#[test]
+fn game_mode_during_fallback_stops_cpu_child_without_ready_or_error() {
+    let sink = RecordingSink::new();
+    let manager = SidecarManager::with_config(
+        sink.clone(),
+        dual_engine_config("auto", true, "crash", "slow-load"),
+    );
+
+    manager.engine_load().expect("engine_load should succeed");
+    sink.wait_for_stderr_contains("fake_sidecar slow-load started", Duration::from_secs(5));
+
+    manager
+        .game_mode_on()
+        .expect("game_mode_on during fallback should succeed");
+
+    assert!(manager.child_pid().is_none());
+    assert_eq!(manager.status().state, "stopped");
+    let statuses = sink.statuses();
+    assert!(
+        !statuses
+            .iter()
+            .any(|s| s.state == "ready" || s.state == "error"),
+        "expected neither ready nor error after Game Mode during fallback: {statuses:?}"
+    );
+    assert_eq!(statuses.last().unwrap().state, "stopped");
+}
+
+#[test]
+fn bundled_small_model_is_used_in_place_without_network_on_auto_load() {
+    let home = tempfile::tempdir().unwrap();
+    let exe = tempfile::tempdir().unwrap();
+    let bundled_dir = exe.path().join("models");
+    std::fs::create_dir_all(&bundled_dir).unwrap();
+    std::fs::write(bundled_dir.join("ggml-small.bin"), b"bundled-small-weights").unwrap();
+
+    let http = FakeHttpClient::new(|_, _| panic!("network must not be called"));
+    let sink = RecordingSink::new();
+    let cfg = SidecarConfig {
+        binary_path: Some(fake_sidecar_binary()),
+        extra_args: vec!["--mode=normal".to_string()],
+        model_path: None,
+        model_name: Some("auto".to_string()),
+        device: Some("auto".to_string()),
+        models_home_dir: Some(home.path().to_path_buf()),
+        models_exe_dir: Some(exe.path().to_path_buf()),
+        cuda_driver_checker: Some(Arc::new(|| true)),
+        vram_detector: Some(Arc::new(FixedVram(Some(12.0)))),
+        http_client: Some(http.clone()),
+        ..SidecarConfig::default()
+    };
+    let manager = SidecarManager::with_config(sink.clone(), cfg);
+
+    manager.engine_load().expect("engine_load should succeed");
+    sink.wait_for_status("ready", Duration::from_secs(5));
+    assert_eq!(http.calls(), 0);
+    assert!(sink.downloads().is_empty());
+    assert!(!home
+        .path()
+        .join(".whisperkey")
+        .join("models")
+        .join("ggml-small.bin")
+        .exists());
 }

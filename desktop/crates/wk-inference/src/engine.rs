@@ -6,6 +6,42 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 use crate::logging;
 
+/// 1.1 seconds of 16 kHz mono silence used to warm up whisper kernels before reporting `ready`.
+const WARMUP_SAMPLES: usize = 17_600;
+
+/// Error message returned when the host x86/x86_64 processor lacks AVX2 or FMA support.
+const UNSUPPORTED_CPU_ERROR: &str = "This PC's processor is not supported: AVX2 is required.";
+
+/// Returns the inference thread count: 4 when using CUDA, or `(available_parallelism / 2).clamp(2, 8)` on CPU.
+pub(crate) fn compute_thread_count(using_cuda: bool, available_parallelism: usize) -> i32 {
+    if using_cuda {
+        4
+    } else {
+        (available_parallelism / 2).clamp(2, 8) as i32
+    }
+}
+
+fn check_cpu_features_with(avx2_and_fma_supported: bool) -> Result<(), String> {
+    if avx2_and_fma_supported {
+        Ok(())
+    } else {
+        Err(UNSUPPORTED_CPU_ERROR.to_string())
+    }
+}
+
+fn check_cpu_features() -> Result<(), String> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        check_cpu_features_with(
+            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"),
+        )
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        Ok(())
+    }
+}
+
 /// Configuration passed when loading a Whisper model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadConfig {
@@ -60,11 +96,12 @@ impl WhisperEngine {
     fn build_params(
         language: Option<&str>,
         initial_prompt: Option<&str>,
+        n_threads: i32,
     ) -> FullParams<'static, 'static> {
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_no_context(true);
         params.set_single_segment(false);
-        params.set_n_threads(4);
+        params.set_n_threads(n_threads);
         params.set_print_progress(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
@@ -102,6 +139,8 @@ impl InferenceEngine for WhisperEngine {
         // Release any previously loaded model/state before loading a new one.
         self.loaded = None;
 
+        check_cpu_features()?;
+
         Self::validate_no_nul("model_path", &config.model_path)?;
         if let Some(ref lang) = config.language {
             Self::validate_no_nul("language", lang)?;
@@ -118,26 +157,37 @@ impl InferenceEngine for WhisperEngine {
         logging::reset_cuda_detected();
 
         let mut ctx_params = WhisperContextParameters::default();
-        ctx_params.use_gpu(true);
+        ctx_params.use_gpu(cfg!(feature = "cuda"));
 
         let ctx = WhisperContext::new_with_params(path, ctx_params)
             .map_err(|e| format!("failed to initialize whisper context: {e}"))?;
-        let state = ctx
+        let mut state = ctx
             .create_state()
             .map_err(|e| format!("failed to create whisper state: {e}"))?;
+
+        let gpu = cfg!(feature = "cuda") && logging::cuda_detected();
+        let parallelism = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        let n_threads = compute_thread_count(gpu, parallelism);
 
         let params_template = Self::build_params(
             config.language.as_deref(),
             config.initial_prompt.as_deref(),
+            n_threads,
         );
+
+        // Warm up kernels and verify the active backend succeeds before reporting ready.
+        let warmup_silence = vec![0.0_f32; WARMUP_SAMPLES];
+        state
+            .full(params_template.clone(), &warmup_silence)
+            .map_err(|e| format!("whisper warm-up inference failed: {e}"))?;
 
         let model = path
             .file_name()
             .and_then(|name| name.to_str())
             .map(ToString::to_string)
             .unwrap_or_else(|| config.model_path.clone());
-
-        let gpu = logging::cuda_detected();
 
         self.loaded = Some(LoadedModel {
             state,
@@ -187,5 +237,35 @@ impl InferenceEngine for WhisperEngine {
 
     fn unload(&mut self) {
         self.loaded = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_thread_count_keeps_four_for_cuda_and_clamps_half_cores_for_cpu() {
+        for cores in [1, 2, 4, 8, 16, 32] {
+            assert_eq!(compute_thread_count(true, cores), 4);
+        }
+
+        assert_eq!(compute_thread_count(false, 1), 2);
+        assert_eq!(compute_thread_count(false, 2), 2);
+        assert_eq!(compute_thread_count(false, 4), 2);
+        assert_eq!(compute_thread_count(false, 6), 3);
+        assert_eq!(compute_thread_count(false, 8), 4);
+        assert_eq!(compute_thread_count(false, 12), 6);
+        assert_eq!(compute_thread_count(false, 16), 8);
+        assert_eq!(compute_thread_count(false, 32), 8);
+    }
+
+    #[test]
+    fn check_cpu_features_with_returns_clear_error_when_missing() {
+        assert_eq!(check_cpu_features_with(true), Ok(()));
+        assert_eq!(
+            check_cpu_features_with(false),
+            Err("This PC's processor is not supported: AVX2 is required.".to_string())
+        );
     }
 }

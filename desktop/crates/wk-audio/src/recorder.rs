@@ -79,6 +79,12 @@ enum WorkerCommand {
     },
     Stop(Sender<Result<()>>),
     Cancel(Sender<Result<()>>),
+    SetDevice {
+        device_name: Option<String>,
+        reply: Sender<()>,
+    },
+    #[cfg(test)]
+    GetDevice(Sender<Option<String>>),
     Shutdown,
 }
 
@@ -183,6 +189,32 @@ impl Recorder {
         reply_rx.recv().map_err(|_| AudioError::WorkerUnavailable)?
     }
 
+    /// Updates the input device name on the worker thread for subsequent recordings.
+    /// Does not interrupt an active recording session.
+    pub fn set_device(&self, device_name: Option<String>) -> Result<()> {
+        let normalized = device_name
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .send(WorkerCommand::SetDevice {
+                device_name: normalized,
+                reply: reply_tx,
+            })
+            .map_err(|_| AudioError::WorkerUnavailable)?;
+        reply_rx.recv().map_err(|_| AudioError::WorkerUnavailable)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn configured_device(&self) -> Result<Option<String>> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.cmd_tx
+            .send(WorkerCommand::GetDevice(reply_tx))
+            .map_err(|_| AudioError::WorkerUnavailable)?;
+        reply_rx.recv().map_err(|_| AudioError::WorkerUnavailable)
+    }
+
     /// Returns a receiver handle for outgoing [`AudioChunk`] values.
     pub fn chunks(&self) -> crossbeam_channel::Receiver<AudioChunk> {
         self.chunk_rx.clone()
@@ -216,7 +248,7 @@ impl Drop for Recorder {
 }
 
 fn run_worker(
-    config: AudioConfig,
+    mut config: AudioConfig,
     cmd_rx: Receiver<WorkerCommand>,
     chunk_tx: Sender<AudioChunk>,
     level_tx: Sender<f32>,
@@ -234,7 +266,7 @@ fn run_worker(
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     if !handle_command(
                         cmd,
-                        &config,
+                        &mut config,
                         &mut active,
                         &chunk_tx,
                         &level_tx,
@@ -249,7 +281,7 @@ fn run_worker(
                     Ok(cmd) => {
                         if !handle_command(
                             cmd,
-                            &config,
+                            &mut config,
                             &mut active,
                             &chunk_tx,
                             &level_tx,
@@ -271,7 +303,7 @@ fn run_worker(
                 Ok(cmd) => {
                     if !handle_command(
                         cmd,
-                        &config,
+                        &mut config,
                         &mut active,
                         &chunk_tx,
                         &level_tx,
@@ -290,7 +322,7 @@ fn run_worker(
 #[allow(clippy::too_many_arguments)]
 fn handle_command(
     cmd: WorkerCommand,
-    config: &AudioConfig,
+    config: &mut AudioConfig,
     active: &mut Option<ActiveSession>,
     chunk_tx: &Sender<AudioChunk>,
     level_tx: &Sender<f32>,
@@ -313,7 +345,7 @@ fn handle_command(
             match res {
                 Ok((capture, ring)) => {
                     let resampler = LinearResampler::new(capture.sample_rate, TARGET_SAMPLE_RATE);
-                    let chunker = AudioChunker::with_epoch(ChunkerConfig::from(config), epoch);
+                    let chunker = AudioChunker::with_epoch(ChunkerConfig::from(&*config), epoch);
                     let baseline_drops = ring.dropped_samples();
                     *active = Some(ActiveSession {
                         capture,
@@ -346,6 +378,16 @@ fn handle_command(
         WorkerCommand::Cancel(reply) => {
             cancel_session(active, level_tx, is_recording);
             let _ = reply.send(Ok(()));
+            true
+        }
+        WorkerCommand::SetDevice { device_name, reply } => {
+            config.device_name = device_name;
+            let _ = reply.send(());
+            true
+        }
+        #[cfg(test)]
+        WorkerCommand::GetDevice(reply) => {
+            let _ = reply.send(config.device_name.clone());
             true
         }
         WorkerCommand::Shutdown => {
@@ -531,5 +573,74 @@ fn report_session_warnings(session: &mut ActiveSession, force: bool) {
             "cpal input stream reported errors"
         );
         session.last_reported_stream_errors = total_errors;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_device_updates_worker_config_and_normalizes_blank_values() {
+        let recorder = Recorder::new(AudioConfig::default()).expect("recorder init should succeed");
+        assert_eq!(recorder.configured_device().unwrap(), None);
+
+        recorder
+            .set_device(Some("  USB Mic  ".to_string()))
+            .expect("set_device should succeed");
+        assert_eq!(
+            recorder.configured_device().unwrap(),
+            Some("USB Mic".to_string())
+        );
+
+        recorder
+            .set_device(Some("   ".to_string()))
+            .expect("blank set_device should normalize to None");
+        assert_eq!(recorder.configured_device().unwrap(), None);
+
+        recorder
+            .set_device(Some("Headset".to_string()))
+            .expect("set_device should succeed");
+        assert_eq!(
+            recorder.configured_device().unwrap(),
+            Some("Headset".to_string())
+        );
+
+        recorder
+            .set_device(None)
+            .expect("None set_device should clear device");
+        assert_eq!(recorder.configured_device().unwrap(), None);
+    }
+
+    #[test]
+    fn handle_command_set_device_does_not_affect_active_slot() {
+        let mut config = AudioConfig::default();
+        let mut active: Option<ActiveSession> = None;
+        let (chunk_tx, _chunk_rx) = crossbeam_channel::bounded(4);
+        let (level_tx, _level_rx) = crossbeam_channel::bounded(4);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let recording = Arc::new(AtomicBool::new(true));
+
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        let keep_running = handle_command(
+            WorkerCommand::SetDevice {
+                device_name: Some("Studio Mic".to_string()),
+                reply: reply_tx,
+            },
+            &mut config,
+            &mut active,
+            &chunk_tx,
+            &level_tx,
+            &dropped,
+            &recording,
+        );
+
+        assert!(keep_running);
+        reply_rx.recv().expect("reply should be sent");
+        assert_eq!(config.device_name.as_deref(), Some("Studio Mic"));
+        assert!(
+            recording.load(Ordering::Acquire),
+            "set_device must not alter active recording flag"
+        );
     }
 }

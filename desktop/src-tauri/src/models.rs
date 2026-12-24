@@ -252,6 +252,45 @@ pub fn resolve_model_name(configured: &str, vram: &dyn VramDetector) -> Result<S
     }
 }
 
+/// Resolves a configured model name (including `"auto"`) to a concrete Whisper model identifier,
+/// taking into account whether the CPU engine is selected and which models are available locally.
+///
+/// For `"auto"`:
+/// - Uses `"small"` as the recommendation when `use_cpu` is `true`; otherwise uses the VRAM table.
+/// - If the recommended model is available locally, selects it.
+/// - Otherwise, if `"small"` is available locally, selects `"small"` to avoid an unnecessary download.
+/// - Otherwise returns the recommended model so it can be downloaded.
+pub fn resolve_model_name_for_engine<F>(
+    configured: &str,
+    vram: &dyn VramDetector,
+    use_cpu: bool,
+    is_available: F,
+) -> Result<String, ModelError>
+where
+    F: Fn(&str) -> bool,
+{
+    if !crate::config::VALID_MODEL_NAMES.contains(&configured) {
+        return Err(ModelError::InvalidModelName(configured.to_string()));
+    }
+    if configured != "auto" {
+        return Ok(configured.to_string());
+    }
+
+    let recommended = if use_cpu {
+        "small".to_string()
+    } else {
+        resolve_model_name("auto", vram)?
+    };
+
+    if is_available(&recommended) {
+        Ok(recommended)
+    } else if recommended != "small" && is_available("small") {
+        Ok("small".to_string())
+    } else {
+        Ok(recommended)
+    }
+}
+
 /// Returns the GGML filename (`ggml-<name>.bin`) for a resolved model name.
 pub fn model_filename(resolved_name: &str) -> String {
     format!("ggml-{resolved_name}.bin")
@@ -277,10 +316,14 @@ pub fn calculate_percent(downloaded: u64, total: Option<u64>) -> u8 {
     }
 }
 
-/// Ensures the configured model exists under `home_dir/.whisperkey/models/`, downloading it if missing.
-pub fn ensure_model_with<F>(
+/// Ensures the configured model exists in `home_dir/.whisperkey/models/` or `exe_dir/models/`,
+/// downloading into `home_dir/.whisperkey/models/` only when neither location has the file.
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_model_with_bundled<F>(
     home_dir: &Path,
+    exe_dir: Option<&Path>,
     configured_model: &str,
+    use_cpu: bool,
     vram: &dyn VramDetector,
     downloader: &dyn HttpDownloader,
     cancel: &AtomicBool,
@@ -289,8 +332,13 @@ pub fn ensure_model_with<F>(
 where
     F: FnMut(ModelDownloadEvent, DownloadEventKind),
 {
-    let model_name = resolve_model_name(configured_model, vram)?;
-    match crate::resolver::resolve_model_path_with(home_dir, &model_name, |p| p.is_file()) {
+    let model_name = resolve_model_name_for_engine(configured_model, vram, use_cpu, |name| {
+        crate::resolver::resolve_model_path_with_bundled(home_dir, exe_dir, name, |p| p.is_file())
+            .is_ok()
+    })?;
+    match crate::resolver::resolve_model_path_with_bundled(home_dir, exe_dir, &model_name, |p| {
+        p.is_file()
+    }) {
         Ok(path) => Ok(EnsureModelResult {
             model_name,
             path,
@@ -305,6 +353,30 @@ where
             })
         }
     }
+}
+
+/// Ensures the configured model exists under `home_dir/.whisperkey/models/`, downloading it if missing.
+pub fn ensure_model_with<F>(
+    home_dir: &Path,
+    configured_model: &str,
+    vram: &dyn VramDetector,
+    downloader: &dyn HttpDownloader,
+    cancel: &AtomicBool,
+    on_event: F,
+) -> Result<EnsureModelResult, ModelError>
+where
+    F: FnMut(ModelDownloadEvent, DownloadEventKind),
+{
+    ensure_model_with_bundled(
+        home_dir,
+        None,
+        configured_model,
+        false,
+        vram,
+        downloader,
+        cancel,
+        on_event,
+    )
 }
 
 enum AttemptOutcome {
@@ -941,5 +1013,227 @@ mod tests {
         assert_eq!(*last_kind, DownloadEventKind::Completed);
         assert_eq!(last_ev.percent, 100);
         assert_eq!(last_ev.downloaded_bytes, total);
+    }
+
+    #[test]
+    fn auto_prefers_recommended_when_available_even_if_small_is_bundled() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = tempfile::tempdir().unwrap();
+        let user_dir = home.path().join(".whisperkey").join("models");
+        let bundled_dir = exe.path().join("models");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        let user_medium = user_dir.join("ggml-medium.bin");
+        std::fs::write(&user_medium, b"user-medium").unwrap();
+        std::fs::write(bundled_dir.join("ggml-small.bin"), b"bundled-small").unwrap();
+
+        let downloader = ScriptedDownloader::new(part_path_for(&user_medium), |_, _, _| {
+            panic!("must not download when recommended model is present")
+        });
+        let cancel = AtomicBool::new(false);
+
+        let res = ensure_model_with_bundled(
+            home.path(),
+            Some(exe.path()),
+            "auto",
+            false,
+            &FixedVram(Some(12.0)),
+            &downloader,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(res.model_name, "medium");
+        assert_eq!(res.path, user_medium);
+        assert!(!res.downloaded);
+        assert_eq!(downloader.calls(), 0);
+    }
+
+    #[test]
+    fn auto_falls_back_to_bundled_small_in_place_without_copying_or_downloading() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = tempfile::tempdir().unwrap();
+        let bundled_dir = exe.path().join("models");
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        let bundled_small = bundled_dir.join("ggml-small.bin");
+        std::fs::write(&bundled_small, b"bundled-small").unwrap();
+
+        let downloader = ScriptedDownloader::new(part_path_for(&bundled_small), |_, _, _| {
+            panic!("must not download when bundled small is present")
+        });
+        let cancel = AtomicBool::new(false);
+
+        let res = ensure_model_with_bundled(
+            home.path(),
+            Some(exe.path()),
+            "auto",
+            false,
+            &FixedVram(Some(12.0)),
+            &downloader,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(res.model_name, "small");
+        assert_eq!(res.path, bundled_small);
+        assert!(!res.downloaded);
+        assert_eq!(downloader.calls(), 0);
+        assert!(!home
+            .path()
+            .join(".whisperkey")
+            .join("models")
+            .join("ggml-small.bin")
+            .exists());
+    }
+
+    #[test]
+    fn auto_prefers_user_small_over_bundled_small_when_recommended_missing() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = tempfile::tempdir().unwrap();
+        let user_dir = home.path().join(".whisperkey").join("models");
+        let bundled_dir = exe.path().join("models");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        let user_small = user_dir.join("ggml-small.bin");
+        std::fs::write(&user_small, b"user-small").unwrap();
+        std::fs::write(bundled_dir.join("ggml-small.bin"), b"bundled-small").unwrap();
+
+        let downloader = ScriptedDownloader::new(part_path_for(&user_small), |_, _, _| {
+            panic!("must not download when user small is present")
+        });
+        let cancel = AtomicBool::new(false);
+
+        let res = ensure_model_with_bundled(
+            home.path(),
+            Some(exe.path()),
+            "auto",
+            false,
+            &FixedVram(Some(12.0)),
+            &downloader,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(res.model_name, "small");
+        assert_eq!(res.path, user_small);
+        assert!(!res.downloaded);
+        assert_eq!(downloader.calls(), 0);
+    }
+
+    #[test]
+    fn auto_downloads_recommended_when_neither_recommended_nor_small_is_present() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = tempfile::tempdir().unwrap();
+        let dest = home
+            .path()
+            .join(".whisperkey")
+            .join("models")
+            .join("ggml-medium.bin");
+        let payload = b"downloaded-medium".to_vec();
+        let payload_len = payload.len() as u64;
+
+        let downloader = ScriptedDownloader::new(part_path_for(&dest), move |_, _, _| {
+            Ok(HttpResponseStream {
+                content_length: Some(payload_len),
+                reader: Box::new(Cursor::new(payload.clone())),
+            })
+        });
+        let cancel = AtomicBool::new(false);
+
+        let res = ensure_model_with_bundled(
+            home.path(),
+            Some(exe.path()),
+            "auto",
+            false,
+            &FixedVram(Some(12.0)),
+            &downloader,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(res.model_name, "medium");
+        assert_eq!(res.path, dest);
+        assert!(res.downloaded);
+        assert_eq!(downloader.calls(), 1);
+    }
+
+    #[test]
+    fn auto_recommends_small_on_cpu_even_when_larger_model_is_available() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = tempfile::tempdir().unwrap();
+        let user_dir = home.path().join(".whisperkey").join("models");
+        let bundled_dir = exe.path().join("models");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        std::fs::write(user_dir.join("ggml-large-v3.bin"), b"large").unwrap();
+        let bundled_small = bundled_dir.join("ggml-small.bin");
+        std::fs::write(&bundled_small, b"small").unwrap();
+
+        let downloader = ScriptedDownloader::new(part_path_for(&bundled_small), |_, _, _| {
+            panic!("must not download")
+        });
+        let cancel = AtomicBool::new(false);
+
+        let res = ensure_model_with_bundled(
+            home.path(),
+            Some(exe.path()),
+            "auto",
+            true,
+            &FixedVram(Some(24.0)),
+            &downloader,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(res.model_name, "small");
+        assert_eq!(res.path, bundled_small);
+        assert!(!res.downloaded);
+        assert_eq!(downloader.calls(), 0);
+    }
+
+    #[test]
+    fn explicit_model_name_downloads_requested_model_even_when_small_is_bundled() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = tempfile::tempdir().unwrap();
+        let bundled_dir = exe.path().join("models");
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        std::fs::write(bundled_dir.join("ggml-small.bin"), b"bundled-small").unwrap();
+
+        let dest = home
+            .path()
+            .join(".whisperkey")
+            .join("models")
+            .join("ggml-medium.bin");
+        let payload = b"explicit-medium".to_vec();
+        let payload_len = payload.len() as u64;
+        let downloader = ScriptedDownloader::new(part_path_for(&dest), move |_, _, _| {
+            Ok(HttpResponseStream {
+                content_length: Some(payload_len),
+                reader: Box::new(Cursor::new(payload.clone())),
+            })
+        });
+        let cancel = AtomicBool::new(false);
+
+        let res = ensure_model_with_bundled(
+            home.path(),
+            Some(exe.path()),
+            "medium",
+            true,
+            &FixedVram(Some(12.0)),
+            &downloader,
+            &cancel,
+            |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(res.model_name, "medium");
+        assert_eq!(res.path, dest);
+        assert!(res.downloaded);
+        assert_eq!(downloader.calls(), 1);
     }
 }

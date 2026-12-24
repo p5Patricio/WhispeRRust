@@ -41,11 +41,15 @@ pub struct Config {
 #[serde(default)]
 pub struct AppConfig {
     pub first_run: bool,
+    pub load_on_start: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { first_run: true }
+        Self {
+            first_run: true,
+            load_on_start: true,
+        }
     }
 }
 
@@ -451,6 +455,8 @@ font_size = {font_size}
 [app]
 # Whether this is the first launch of the application
 first_run = {first_run}
+# Automatically load the Whisper model when the application starts
+load_on_start = {load_on_start}
 
 [transcription]
 # Transcription language (\"\" = auto-detect, recommended for Spanglish)
@@ -487,6 +493,7 @@ vad = {vad}
         opacity = format_toml_float(config.overlay.opacity),
         font_size = config.overlay.font_size,
         first_run = config.app.first_run,
+        load_on_start = config.app.load_on_start,
         language = format_toml_str(&config.transcription.language),
         prompt = format_toml_str(&config.transcription.prompt),
         min_duration = format_toml_float(config.transcription.min_duration),
@@ -668,15 +675,8 @@ fn import_key_or_default<T, F>(
 fn import_python_table(root: &toml::Table) -> Config {
     let mut cfg = Config::default();
 
-    let app_tbl = extract_table(root, "app");
-    import_key_or_default(
-        app_tbl,
-        "app",
-        "first_run",
-        &mut cfg.app.first_run,
-        toml::Value::as_bool,
-        |_| Ok(()),
-    );
+    // Users migrating from Python WhisperKey always see the welcome tour on first WhispeRRust launch.
+    cfg.app.first_run = true;
 
     let model_tbl = extract_table(root, "model");
     import_key_or_default(
@@ -1231,8 +1231,8 @@ beam_size = 0
 
         let loaded = load_config_from(tmp.path());
 
-        // Valid keys preserved
-        assert!(!loaded.app.first_run);
+        // Migrating from Python WhisperKey always shows the welcome tour once.
+        assert!(loaded.app.first_run);
         assert_eq!(loaded.model.name, "small");
         assert_eq!(loaded.audio.device, "Blue Yeti");
         assert_eq!(loaded.audio.sample_rate, 48_000);
@@ -1454,5 +1454,34 @@ load_model_key = "shift"
             let err = validate_config(&cfg).unwrap_err();
             assert!(err.contains("overlay.font_size"), "err: {err}");
         }
+    }
+
+    #[test]
+    fn missing_load_on_start_defaults_to_true_and_false_round_trips_with_comment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = config_path_in(tmp.path());
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "[app]\nfirst_run = false\n").unwrap();
+
+        let loaded = load_config_from(tmp.path());
+        assert!(!loaded.app.first_run, "existing own config must keep first_run");
+        assert!(
+            loaded.app.load_on_start,
+            "missing load_on_start key must default to true"
+        );
+
+        let mut updated = loaded.clone();
+        updated.app.load_on_start = false;
+        let rendered = render_config_toml(&updated);
+        assert!(
+            rendered.contains("# Automatically load the Whisper model when the application starts"),
+            "rendered template must comment load_on_start"
+        );
+        assert!(rendered.contains("load_on_start = false"));
+
+        write_config_to(&target, &updated).unwrap();
+        let reloaded = load_config_from(tmp.path());
+        assert!(!reloaded.app.load_on_start);
+        assert!(!reloaded.app.first_run);
     }
 }

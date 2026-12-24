@@ -76,13 +76,18 @@ pub fn map_input_devices(raw_devices: Vec<String>) -> Vec<AudioDeviceOption> {
     options
 }
 
-/// Resolves `"auto"` via `vram` and checks download presence for every valid model option.
-pub fn build_models_overview<F>(vram: &dyn VramDetector, is_downloaded: F) -> ModelsOverview
+/// Resolves `"auto"` via the shared engine resolver and checks download presence for every model option.
+pub fn build_models_overview_for_engine<F>(
+    vram: &dyn VramDetector,
+    use_cpu: bool,
+    is_downloaded: F,
+) -> ModelsOverview
 where
     F: Fn(&str) -> bool,
 {
-    let auto_resolved_model = crate::models::resolve_model_name("auto", vram)
-        .unwrap_or_else(|_| "small".to_string());
+    let auto_resolved_model =
+        crate::models::resolve_model_name_for_engine("auto", vram, use_cpu, &is_downloaded)
+            .unwrap_or_else(|_| "small".to_string());
     let models = crate::config::VALID_MODEL_NAMES
         .iter()
         .map(|&name| {
@@ -104,11 +109,30 @@ where
     }
 }
 
+/// Resolves `"auto"` via `vram` and checks download presence for every valid model option.
+pub fn build_models_overview<F>(vram: &dyn VramDetector, is_downloaded: F) -> ModelsOverview
+where
+    F: Fn(&str) -> bool,
+{
+    build_models_overview_for_engine(vram, false, is_downloaded)
+}
+
+/// Inspects `home_dir/.whisperkey/models` and optional bundled `exe_dir/models` to build a [`ModelsOverview`].
+pub fn get_models_overview_in_with(
+    home_dir: &Path,
+    exe_dir: Option<&Path>,
+    vram: &dyn VramDetector,
+    use_cpu: bool,
+) -> ModelsOverview {
+    build_models_overview_for_engine(vram, use_cpu, |name| {
+        crate::resolver::resolve_model_path_with_bundled(home_dir, exe_dir, name, |p| p.is_file())
+            .is_ok()
+    })
+}
+
 /// Inspects `~/.whisperkey/models` under `home_dir` and GPU VRAM to build a [`ModelsOverview`].
 pub fn get_models_overview_in(home_dir: &Path, vram: &dyn VramDetector) -> ModelsOverview {
-    build_models_overview(vram, |name| {
-        crate::resolver::resolve_model_path_with(home_dir, name, |p| p.is_file()).is_ok()
-    })
+    get_models_overview_in_with(home_dir, None, vram, false)
 }
 
 fn normalized_optional_shortcut(raw: &str) -> String {
@@ -156,9 +180,6 @@ pub fn diff_config_changes(old: &Config, new: &Config) -> SaveConfigOutcome {
 
     if hotkeys_changed(&old.hotkeys, &new.hotkeys) {
         restart_required.push("Hotkeys".to_string());
-    }
-    if old.audio.device != new.audio.device {
-        restart_required.push("Audio device".to_string());
     }
     if old.audio.notification_sounds != new.audio.notification_sounds {
         restart_required.push("Notification sounds".to_string());
@@ -330,10 +351,71 @@ mod tests {
         let medium_entry = overview.models.iter().find(|m| m.name == "medium").unwrap();
         assert!(!medium_entry.downloaded);
 
-        // When VRAM is lower (3 GB -> tiny) and tiny is missing, auto reflects missing status.
-        let low_vram = build_models_overview(&FixedVram(Some(3.0)), |name| name == "small");
-        assert_eq!(low_vram.auto_resolved_model, "tiny");
-        assert!(!low_vram.models.iter().find(|m| m.name == "auto").unwrap().downloaded);
+        // When VRAM is lower (3 GB -> tiny) and tiny is missing but small is present, auto uses small.
+        let low_vram_with_small =
+            build_models_overview(&FixedVram(Some(3.0)), |name| name == "small");
+        assert_eq!(low_vram_with_small.auto_resolved_model, "small");
+        assert!(low_vram_with_small
+            .models
+            .iter()
+            .find(|m| m.name == "auto")
+            .unwrap()
+            .downloaded);
+
+        // When neither recommended tiny nor small is present, auto stays on tiny and reports missing.
+        let low_vram_empty = build_models_overview(&FixedVram(Some(3.0)), |_| false);
+        assert_eq!(low_vram_empty.auto_resolved_model, "tiny");
+        assert!(!low_vram_empty
+            .models
+            .iter()
+            .find(|m| m.name == "auto")
+            .unwrap()
+            .downloaded);
+    }
+
+    #[test]
+    fn get_models_overview_in_with_reports_bundled_models_and_matches_cpu_resolution() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = tempfile::tempdir().unwrap();
+        let user_dir = home.path().join(".whisperkey").join("models");
+        let bundled_dir = exe.path().join("models");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&bundled_dir).unwrap();
+        std::fs::write(bundled_dir.join("ggml-small.bin"), b"bundled").unwrap();
+
+        let gpu_overview =
+            get_models_overview_in_with(home.path(), Some(exe.path()), &FixedVram(Some(12.0)), false);
+        assert_eq!(gpu_overview.auto_resolved_model, "small");
+        assert!(gpu_overview
+            .models
+            .iter()
+            .find(|m| m.name == "small")
+            .unwrap()
+            .downloaded);
+        assert!(gpu_overview
+            .models
+            .iter()
+            .find(|m| m.name == "auto")
+            .unwrap()
+            .downloaded);
+        assert!(!gpu_overview
+            .models
+            .iter()
+            .find(|m| m.name == "medium")
+            .unwrap()
+            .downloaded);
+
+        // On CPU, auto recommends small even when medium is present locally.
+        std::fs::write(user_dir.join("ggml-medium.bin"), b"medium").unwrap();
+        let cpu_overview =
+            get_models_overview_in_with(home.path(), Some(exe.path()), &FixedVram(Some(12.0)), true);
+        assert_eq!(cpu_overview.auto_resolved_model, "small");
+        assert!(cpu_overview
+            .models
+            .iter()
+            .find(|m| m.name == "auto")
+            .unwrap()
+            .downloaded);
     }
 
     #[test]
@@ -356,8 +438,19 @@ mod tests {
         let outcome = diff_config_changes(&old, &new);
         assert_eq!(
             outcome.restart_required,
-            vec!["Hotkeys", "Audio device", "Notification sounds", "Overlay"]
+            vec!["Hotkeys", "Notification sounds", "Overlay"]
         );
+        assert!(outcome.next_load_changes.is_empty());
+    }
+
+    #[test]
+    fn diff_config_changes_audio_device_does_not_require_restart() {
+        let old = Config::default();
+        let mut new = old.clone();
+        new.audio.device = "USB Mic".to_string();
+
+        let outcome = diff_config_changes(&old, &new);
+        assert!(outcome.restart_required.is_empty());
         assert!(outcome.next_load_changes.is_empty());
     }
 

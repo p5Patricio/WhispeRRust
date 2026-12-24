@@ -142,12 +142,17 @@ fn get_config(config: State<'_, Mutex<Config>>) -> Result<Config, String> {
         .map_err(|_| "configuration state lock poisoned".to_string())
 }
 
-fn sidecar_runtime_params(cfg: &Config) -> (String, Option<String>, Option<String>) {
+fn sidecar_runtime_params(cfg: &Config) -> (String, String, Option<String>, Option<String>) {
     let language = (!cfg.transcription.language.trim().is_empty())
         .then(|| cfg.transcription.language.clone());
     let initial_prompt = (!cfg.transcription.prompt.is_empty())
         .then(|| cfg.transcription.prompt.clone());
-    (cfg.model.name.clone(), language, initial_prompt)
+    (
+        cfg.model.name.clone(),
+        cfg.model.device.clone(),
+        language,
+        initial_prompt,
+    )
 }
 
 /// Validates and writes a new application configuration to disk, returning which changes require a restart or next model load.
@@ -157,6 +162,7 @@ fn save_config(
     new_config: Config,
     config: State<'_, Mutex<Config>>,
     manager: State<'_, SidecarManager>,
+    recorder: State<'_, Arc<Recorder>>,
     limits: State<'_, Arc<TranscriptionLimits>>,
 ) -> Result<SaveConfigOutcome, String> {
     config::validate_config(&new_config)?;
@@ -169,7 +175,10 @@ fn save_config(
     };
     config::write_config(&new_config)?;
     let outcome = settings::diff_config_changes(&old_config, &new_config);
-    let (model_name, language, initial_prompt) = sidecar_runtime_params(&new_config);
+    let audio_device_changed = old_config.audio.device != new_config.audio.device;
+    let new_audio_device = (!new_config.audio.device.trim().is_empty())
+        .then(|| new_config.audio.device.trim().to_string());
+    let (model_name, model_device, language, initial_prompt) = sidecar_runtime_params(&new_config);
     let min_duration = new_config.transcription.min_duration;
     let max_duration = new_config.transcription.max_duration;
     {
@@ -179,11 +188,90 @@ fn save_config(
         *guard = new_config;
     }
     limits.update(min_duration, max_duration);
-    manager.update_runtime_config(model_name, language, initial_prompt);
+    manager.update_runtime_config(model_name, model_device, language, initial_prompt);
+    if audio_device_changed {
+        recorder
+            .set_device(new_audio_device)
+            .map_err(|e| e.to_string())?;
+    }
     if let Err(err) = app.emit("config-updated", ()) {
         eprintln!("[whisperkey] failed to emit config-updated: {err}");
     }
     Ok(outcome)
+}
+
+/// Marks the first-run welcome tour as completed, persists it, and notifies listeners.
+#[tauri::command]
+fn complete_welcome(app: AppHandle, config: State<'_, Mutex<Config>>) -> Result<(), String> {
+    let updated = {
+        let guard = config
+            .lock()
+            .map_err(|_| "configuration state lock poisoned".to_string())?;
+        let mut next = guard.clone();
+        next.app.first_run = false;
+        next
+    };
+    config::write_config(&updated)?;
+    {
+        let mut guard = config
+            .lock()
+            .map_err(|_| "configuration state lock poisoned".to_string())?;
+        guard.app.first_run = false;
+    }
+    if let Err(err) = app.emit("config-updated", ()) {
+        eprintln!("[whisperkey] failed to emit config-updated: {err}");
+    }
+    Ok(())
+}
+
+/// Persists `audio.device` (`""` = system default), applies it live for subsequent recordings, and emits `config-updated`.
+#[tauri::command]
+fn set_audio_device(
+    app: AppHandle,
+    device: String,
+    config: State<'_, Mutex<Config>>,
+    recorder: State<'_, Arc<Recorder>>,
+) -> Result<(), String> {
+    let trimmed = device.trim().to_string();
+    let updated = {
+        let guard = config
+            .lock()
+            .map_err(|_| "configuration state lock poisoned".to_string())?;
+        let mut next = guard.clone();
+        next.audio.device = trimmed.clone();
+        next
+    };
+    config::write_config(&updated)?;
+    {
+        let mut guard = config
+            .lock()
+            .map_err(|_| "configuration state lock poisoned".to_string())?;
+        guard.audio.device = trimmed.clone();
+    }
+    recorder
+        .set_device((!trimmed.is_empty()).then_some(trimmed))
+        .map_err(|e| e.to_string())?;
+    if let Err(err) = app.emit("config-updated", ()) {
+        eprintln!("[whisperkey] failed to emit config-updated: {err}");
+    }
+    Ok(())
+}
+
+/// Opens Windows microphone privacy settings (`ms-settings:privacy-microphone`).
+#[tauri::command]
+fn open_microphone_settings() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg("ms-settings:privacy-microphone")
+            .spawn()
+            .map_err(|e| format!("failed to open microphone privacy settings: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Opening microphone privacy settings is only supported on Windows.".to_string())
+    }
 }
 
 /// Validates a single hotkey specification string using the global shortcut parser.
@@ -198,13 +286,17 @@ fn validate_hotkeys(hotkeys: HotkeysConfig) -> HotkeyFieldErrors {
     settings::validate_hotkey_fields(&hotkeys)
 }
 
-/// Resolves `"auto"` via GPU VRAM and returns download availability for each Whisper model option.
+/// Resolves `"auto"` via GPU VRAM and active engine choice, and returns download availability for each Whisper model option.
 #[tauri::command]
-async fn get_models_overview() -> Result<ModelsOverview, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+async fn get_models_overview(manager: State<'_, SidecarManager>) -> Result<ModelsOverview, String> {
+    let (device, cuda_failed, driver) = manager.engine_selection_inputs();
+    tauri::async_runtime::spawn_blocking(move || {
+        let use_cpu = resolver::select_engine_kind(&device, cuda_failed, driver.as_ref())
+            == resolver::EngineKind::Cpu;
         let home = resolver::default_home_dir();
+        let exe_dir = resolver::default_exe_dir();
         let vram = models::NvidiaSmiVramDetector;
-        settings::get_models_overview_in(&home, &vram)
+        settings::get_models_overview_in_with(&home, exe_dir.as_deref(), &vram, use_cpu)
     })
     .await
     .map_err(|e| e.to_string())
@@ -410,8 +502,9 @@ pub(crate) async fn load_engine(app: &AppHandle) -> Result<(), String> {
         .ok_or_else(|| "sidecar manager state unavailable".to_string())?;
     if let Some(cfg) = app.try_state::<Mutex<Config>>() {
         if let Ok(guard) = cfg.lock() {
-            let (model_name, language, initial_prompt) = sidecar_runtime_params(&guard);
-            manager.update_runtime_config(model_name, language, initial_prompt);
+            let (model_name, model_device, language, initial_prompt) =
+                sidecar_runtime_params(&guard);
+            manager.update_runtime_config(model_name, model_device, language, initial_prompt);
         }
     }
     manager.engine_load_async().await
@@ -576,9 +669,11 @@ pub fn run() {
                 });
             }));
 
-            let (model_name, language, initial_prompt) = sidecar_runtime_params(&app_config);
+            let (model_name, model_device, language, initial_prompt) =
+                sidecar_runtime_params(&app_config);
             let sidecar_config = SidecarConfig {
                 model_name: Some(model_name),
+                device: Some(model_device),
                 language,
                 initial_prompt,
                 ..SidecarConfig::default()
@@ -624,6 +719,7 @@ pub fn run() {
             let cancel_ctrl = CancelShortcutController::disabled();
 
             let initial_status = manager.status();
+            let load_on_start = app_config.app.load_on_start;
 
             app.manage(Mutex::new(app_config));
             app.manage(transcription_limits);
@@ -650,6 +746,15 @@ pub fn run() {
                     eprintln!("[whisperkey] failed to emit hotkey-error: {emit_err}");
                 }
             }
+
+            if load_on_start {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = load_engine(&app_handle).await {
+                        eprintln!("[whisperkey] load_on_start failed: {err}");
+                    }
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -675,6 +780,9 @@ pub fn run() {
             recording_stop,
             get_config,
             save_config,
+            complete_welcome,
+            set_audio_device,
+            open_microphone_settings,
             validate_hotkey,
             validate_hotkeys,
             get_models_overview,

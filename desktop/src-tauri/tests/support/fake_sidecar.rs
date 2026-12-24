@@ -26,9 +26,23 @@ fn extract_bool_field(line: &str, key: &str) -> Option<bool> {
 }
 
 fn main() {
-    let mode = std::env::args()
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = args
+        .iter()
         .find_map(|arg| arg.strip_prefix("--mode=").map(str::to_string))
         .unwrap_or_else(|| "normal".to_string());
+    let gpu = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--gpu="))
+        .map(|val| !val.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let tag = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--tag=").map(str::to_string));
+
+    if let Some(label) = tag {
+        eprintln!("fake_sidecar tag={label}");
+    }
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -49,6 +63,14 @@ fn main() {
                 eprintln!("fake_sidecar simulated crash on load");
                 std::process::exit(42);
             }
+            if mode == "load-error" {
+                let _ = writeln!(
+                    stdout,
+                    "{{\"type\":\"error\",\"id\":null,\"message\":\"simulated cuda load error\"}}"
+                );
+                let _ = stdout.flush();
+                continue;
+            }
 
             let model = if mode == "hang" {
                 "hang-model"
@@ -57,7 +79,7 @@ fn main() {
             };
             let _ = writeln!(
                 stdout,
-                "{{\"type\":\"ready\",\"gpu\":true,\"model\":\"{model}\",\"load_ms\":1}}"
+                "{{\"type\":\"ready\",\"gpu\":{gpu},\"model\":\"{model}\",\"load_ms\":1}}"
             );
             let _ = stdout.flush();
             eprintln!("fake_sidecar ready in mode={mode}");
@@ -68,6 +90,10 @@ fn main() {
                 return;
             }
         } else if line.contains("\"type\":\"transcribe\"") {
+            if mode == "crash-on-transcribe" {
+                eprintln!("fake_sidecar simulated crash on transcribe");
+                std::process::exit(42);
+            }
             let id = extract_u64_field(&line, "id").unwrap_or(0);
             if mode == "transcribe-error" {
                 let _ = writeln!(
