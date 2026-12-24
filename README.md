@@ -27,13 +27,45 @@ Dictado por voz 100% local para Windows, escrito en Rust. Mantenés una tecla, h
 
 ## Instalación
 
-**Requisitos:** Windows 10 u 11 de 64 bits y un procesador con AVX2 (casi todos desde 2015). Con una GPU NVIDIA (GTX 900 o posterior) transcribe con CUDA; sin ella usa el procesador, más lento.
+**No necesitás una placa de video: alcanza con el procesador.** Una GPU NVIDIA es opcional y hace que cada dictado sea más rápido. Antes de descargar, mirá en [Compatibilidad](#compatibilidad) qué equipos están probados.
 
 1. Descargá `WhispeRRust_<versión>_x64-setup.exe` desde el [último release](https://github.com/p5Patricio/WhisperKey/releases/latest). Pesa unos 1 GB porque incluye el modelo `small` de Whisper y las librerías de CUDA.
-2. Ejecutalo. No pide permisos de administrador. El instalador todavía no está firmado: si aparece SmartScreen, elegí **Más información** y **Ejecutar de todas formas**.
+2. Ejecutalo. No pide permisos de administrador. Si tu Windows no tiene WebView2 (Windows 11 ya lo trae), lo descarga durante la instalación. El instalador todavía no está firmado: si aparece SmartScreen, elegí **Más información** y **Ejecutar de todas formas**.
 3. Al abrirse carga el modelo incluido, sin descargar nada, y un recorrido corto te deja probar el micrófono y tu primer dictado.
 
-¿Venís de la versión Python? WhispeRRust importa una sola vez tu `%APPDATA%\WhisperKey\config.toml` y reutiliza los modelos que ya descargaste. Desinstalá la versión Python para que las dos apps no compitan por las mismas teclas.
+## Compatibilidad
+
+### Requisitos
+
+| | Qué hace falta |
+|---|---|
+| Sistema | Windows 10 u 11 de 64 bits (x64) |
+| Procesador | **Obligatorio:** con AVX2 y FMA. Los tienen casi todos los Intel Core desde 2013 y los AMD Ryzen; varios Pentium y Celeron, incluso más nuevos, no |
+| GPU | **Opcional.** Solo las NVIDIA aceleran el dictado. Sin una, la app usa el procesador automáticamente |
+| Espacio en disco | Unos 1,3 GB |
+| Micrófono | Cualquiera que Windows reconozca |
+
+### Qué está probado y qué no
+
+La versión 2.0.0 se probó en **un solo equipo real**: una laptop con Windows 11, Intel Core i7-12650H y NVIDIA RTX 4060 Laptop de 8 GB. El resto de la tabla separa lo que comprobamos ahí de lo que esperamos que funcione.
+
+| Equipo | Estado | Qué sabemos |
+|---|---|---|
+| NVIDIA RTX 4060 | ✅ Probado | Entre 0,2 y 0,4 s por dictado corto |
+| Solo procesador (motor de CPU) | ✅ Probado | Unos 2 s por dictado corto con el i7-12650H; el primero tarda más. Se probó en el mismo equipo, sin usar la GPU |
+| Otras NVIDIA, de GTX 900 a RTX 50 | 🟡 Debería funcionar | El instalador incluye código para todas. El de las GTX 900 y 10 se comprobó en la RTX 4060, no en una placa de esa generación. En ellas la primera carga puede tardar bastante más |
+| PC sin GPU NVIDIA, con gráficos AMD o Intel | 🟡 Debería funcionar | Usa el procesador; esos gráficos no aceleran. No se probó en un equipo así |
+| Windows 10 | 🟡 Debería funcionar | No se probó |
+| NVIDIA anterior a GTX 900, o con drivers muy viejos | 🟡 Debería funcionar | Debería pasar al procesador. No se probó |
+| Windows en ARM (Snapdragon) | ❓ No lo sabemos | No se probó y no hay versión para ARM |
+| Procesador sin AVX2 | ❌ No funciona | La app muestra un error que lo explica |
+| Windows de 32 bits, macOS y Linux | ❌ No funciona | No hay versión |
+
+Si la GPU falla o no termina de cargar en 2 minutos, el modo `Auto` pasa al procesador. ¿Lo usaste en un equipo que no está probado? [Contanos cómo te fue](https://github.com/p5Patricio/WhisperKey/issues) con tu procesador, tu GPU y tu versión de Windows.
+
+## Si venís de la versión Python
+
+WhispeRRust importa una sola vez tu `%APPDATA%\WhisperKey\config.toml` y reutiliza los modelos que ya descargaste. Desinstalá la versión Python para que las dos apps no compitan por las mismas teclas.
 
 ## Uso
 

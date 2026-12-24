@@ -5,12 +5,13 @@
 ## Características Principales
 - 100 % offline y privado: el audio nunca sale de tu equipo.
 - Arquitectura nativa en Rust: Tauri 2, `cpal` y `whisper-rs` con CUDA en un sidecar (`wk-inference`) ligado a un Win32 Job Object para liberar recursos al cerrar.
-- Requisitos actuales: Windows 10/11 64-bit y GPU NVIDIA con CUDA (el soporte solo CPU está planificado y aún no está disponible).
-- Instalador NSIS (~470 MB): incluye las librerías del runtime CUDA.
+- Requisitos: Windows 10/11 64-bit y un procesador con AVX2. La GPU es opcional: una NVIDIA (GTX 900 o posterior) acelera el dictado; con gráficos AMD o Intel se usa el procesador.
+- Probado en un solo equipo: Windows 11, Intel Core i7-12650H y NVIDIA RTX 4060 Laptop, con GPU y solo con el procesador.
+- Instalador NSIS (~1 GB): incluye el modelo `small` y las librerías del runtime CUDA. No hace falta descargar nada más para empezar a dictar.
 - Atajos configurables (por defecto): mantener `F9` para push-to-talk, `F10` para iniciar/detener manos libres y `Esc` para cancelar el dictado en curso.
 - Transcripción al soltar: transcribe el dictado completo y lo pega una sola vez donde está el cursor (`Ctrl+V` restaurando el portapapeles previo). Las pausas para pensar no cortan el texto; dictados largos (> 25 s) se dividen en una pausa real y se unen; pulsaciones muy cortas o silenciosas se descartan.
 - Bilingüe español/inglés y Spanglish técnico: detección automática de idioma y prompt inicial opcional para sesgar nombres propios y términos técnicos.
-- Modelos bajo demanda: selección automática según VRAM (`tiny`, `base`, `small`, `medium`, `large-v3`, además de `large-v3-turbo` y `large-v1`/`v2`) descargados desde Hugging Face en `~/.whisperkey/models`.
+- Otros modelos bajo demanda: selección automática según VRAM (`tiny`, `base`, `small`, `medium`, `large-v3`, además de `large-v3-turbo` y `large-v1`/`v2`) descargados desde Hugging Face en `~/.whisperkey/models`.
 - Game Mode: un interruptor detiene el proceso del modelo para liberar toda la VRAM y lo vuelve a cargar al desactivarse.
 - Píldora flotante sin foco (`Listening`, `Recording`, `Transcribing` con segundos transcurridos, `Cancelled`, `Error`), historial con búsqueda, grupos por día y copia en un clic, ícono en bandeja, inicio opcional con Windows y sonidos opcionales.
 - Migración desde la versión anterior: importa una sola vez `%APPDATA%\WhisperKey\config.toml` y reutiliza `~/.whisperkey/models`.

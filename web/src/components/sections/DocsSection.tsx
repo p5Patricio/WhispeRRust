@@ -31,7 +31,7 @@ const DOCS = [
   {
     icon: Cpu,
     title: 'Requisitos',
-    text: 'Windows 10 y 11 de 64 bits y un procesador con AVX2. Con GPU NVIDIA (GTX 900 o posterior) usa CUDA; sin ella transcribe con el procesador, más lento.',
+    text: 'Windows 10 u 11 de 64 bits y un procesador con AVX2. La GPU es opcional: una NVIDIA (GTX 900 o posterior) acelera el dictado. Con gráficos AMD o Intel se usa el procesador.',
   },
   {
     icon: Terminal,

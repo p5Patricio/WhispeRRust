@@ -1,6 +1,6 @@
 # Changelog
 
-## v2.0.0 — Unreleased — WhispeRRust, the Rust rewrite
+## v2.0.0 — 2026-12-24 — WhispeRRust, the Rust rewrite
 
 WhispeRRust replaces the Python app as the main product: a native Windows app
 written in Rust with Tauri 2, CUDA transcription through `whisper-rs` in a
@@ -21,6 +21,8 @@ installers in the v1.x releases.
 - NVIDIA GPUs from the GTX 900 series on use CUDA. PCs without one, or where CUDA
   fails to start, use a CPU engine automatically. The compute device setting is
   now honored.
+- Tested on one PC (Windows 11, Core i7-12650H, RTX 4060 Laptop), on the GPU and on
+  the CPU engine. The README lists what is expected to work but was not tested.
 - A short welcome tour checks the microphone and walks through a first dictation.
 - The microphone can be changed without restarting the app.
 - Faster engine: whisper.cpp was being built without compiler optimizations.

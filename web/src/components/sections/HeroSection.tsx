@@ -47,7 +47,8 @@ export default function HeroSection({ version, downloadUrl }: HeroSectionProps) 
         </ul>
 
         <p className="hero__note">
-          Con GPU NVIDIA transcribe más rápido; sin ella usa el procesador.{' '}
+          No necesitas GPU: alcanza con el procesador. Con una NVIDIA es más rápido.{' '}
+          <a href="#preguntas">Ver equipos probados</a>{' · '}
           <a href="#otras-versiones">Ver versiones anteriores</a>
         </p>
 

@@ -6,7 +6,11 @@ import './FaqSection.css';
 const QUESTIONS = [
   {
     q: '¿Necesito una GPU NVIDIA para usar WhispeRRust?',
-    a: 'No, pero se nota. Con una GPU NVIDIA (GTX 900 o posterior) la transcripción usa CUDA. Sin ella, WhispeRRust usa el procesador automáticamente: funciona igual, pero cada dictado tarda más.',
+    a: 'No. Alcanza con un procesador con AVX2. Una GPU NVIDIA es opcional: en nuestro equipo de prueba, un dictado corto tarda entre 0,2 y 0,4 s con una RTX 4060 y unos 2 s solo con el procesador.',
+  },
+  {
+    q: '¿En qué equipos está probado?',
+    a: 'En uno: Windows 11, Intel Core i7-12650H y NVIDIA RTX 4060 Laptop, con la GPU y también solo con el procesador. Debería funcionar, aunque no lo probamos, en Windows 10, en otras NVIDIA desde la GTX 900 y en equipos con gráficos AMD o Intel, que usan el procesador. No funciona en procesadores sin AVX2.',
   },
   {
     q: '¿Por qué el instalador pesa alrededor de 1 GB?',
