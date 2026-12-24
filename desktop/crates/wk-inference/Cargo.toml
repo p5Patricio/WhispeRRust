@@ -1,14 +1,19 @@
 [package]
 name = "wk-inference"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2021"
 
 [[bin]]
 name = "wk-inference"
 path = "src/main.rs"
 
+[features]
+default = ["cuda"]
+# Without this feature the binary runs on the CPU and needs no NVIDIA library.
+cuda = ["whisper-rs/cuda"]
+
 [dependencies]
 hound = "3.5"
 log = "0.4"
-whisper-rs = { version = "0.16", features = ["cuda", "log_backend"] }
+whisper-rs = { version = "0.16", features = ["log_backend"] }
 wk-protocol = { path = "../wk-protocol" }

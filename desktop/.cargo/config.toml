@@ -2,5 +2,9 @@
 LIBCLANG_PATH = "C:\\Program Files\\LLVM\\bin"
 CUDA_PATH = "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
 CUDA_PATH_V12_9 = "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
-CMAKE_CUDA_ARCHITECTURES = "89"
+# Ship code for every supported GPU: PTX for GTX 900/10 series, native code for
+# RTX 20, 30, 40 and 50 series.
+CMAKE_CUDA_ARCHITECTURES = "50-virtual;61-virtual;75-real;86-real;89-real;120"
+# Do not tune ggml to the build machine; AVX2 becomes the CPU baseline.
+GGML_NATIVE = "OFF"
 CMAKE = "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe"

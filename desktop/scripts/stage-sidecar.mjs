@@ -1,6 +1,10 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 const HOST_TRIPLE = "x86_64-pc-windows-msvc";
@@ -18,16 +22,27 @@ const MSVC_RUNTIME_DLLS = [
   "vcruntime140_1.dll",
 ];
 
+// Whisper model shipped inside the installer, so the first dictation works offline.
+const BUNDLED_MODEL = {
+  file: "ggml-small.bin",
+  url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+  sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+};
+
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(scriptDir, "..");
 
-function buildSidecar() {
-  console.log("[stage-sidecar] Building wk-inference in release mode...");
-  const result = spawnSync("cargo", ["build", "--release", "-p", "wk-inference"], {
-    cwd: desktopDir,
-    stdio: "inherit",
-    shell: false,
-  });
+function buildSidecar(label, targetDir, extraArgs = []) {
+  console.log(`[stage-sidecar] Building wk-inference (${label}) in release mode...`);
+  const result = spawnSync(
+    "cargo",
+    ["build", "--release", "-p", "wk-inference", "--target-dir", targetDir, ...extraArgs],
+    {
+      cwd: desktopDir,
+      stdio: "inherit",
+      shell: false,
+    },
+  );
 
   if (result.error) {
     console.error(`[stage-sidecar] Failed to launch cargo: ${result.error.message}`);
@@ -80,12 +95,51 @@ function stageFile({ label, src, dest, srcStat }) {
   console.log(`[stage-sidecar] copied: ${src} -> ${relDest} (${srcStat.size} bytes)`);
 }
 
-function main() {
-  buildSidecar();
+async function sha256(filePath) {
+  const hash = createHash("sha256");
+  await pipeline(fs.createReadStream(filePath), hash);
+  return hash.digest("hex");
+}
 
+/** Stages the bundled model from the local model folder, or downloads it; the hash is always checked. */
+async function stageModel(dest) {
+  if (fs.existsSync(dest) && (await sha256(dest)) === BUNDLED_MODEL.sha256) {
+    console.log(`[stage-sidecar] up-to-date: ${path.relative(desktopDir, dest)}`);
+    return;
+  }
+
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const partial = `${dest}.part`;
+  const local = path.join(os.homedir(), ".whisperkey", "models", BUNDLED_MODEL.file);
+  if (fs.existsSync(local) && (await sha256(local)) === BUNDLED_MODEL.sha256) {
+    fs.copyFileSync(local, partial);
+  } else {
+    console.log(`[stage-sidecar] Downloading ${BUNDLED_MODEL.url}`);
+    const response = await fetch(BUNDLED_MODEL.url);
+    if (!response.ok || !response.body) {
+      throw new Error(`model download failed with HTTP ${response.status}`);
+    }
+    await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(partial));
+  }
+
+  const actual = await sha256(partial);
+  if (actual !== BUNDLED_MODEL.sha256) {
+    fs.rmSync(partial);
+    throw new Error(`model hash mismatch: expected ${BUNDLED_MODEL.sha256}, got ${actual}`);
+  }
+  fs.renameSync(partial, dest);
+  console.log(`[stage-sidecar] staged model: ${path.relative(desktopDir, dest)}`);
+}
+
+async function main() {
   const cargoTargetDir = process.env.CARGO_TARGET_DIR
     ? path.resolve(desktopDir, process.env.CARGO_TARGET_DIR)
     : path.join(desktopDir, "target");
+  // Separate target folder: both variants produce the same file name.
+  const cpuTargetDir = path.join(cargoTargetDir, "cpu");
+
+  buildSidecar("CUDA", cargoTargetDir);
+  buildSidecar("CPU", cpuTargetDir, ["--no-default-features"]);
 
   const cudaRoot = process.env.CUDA_PATH || process.env.CUDA_PATH_V12_9 || DEFAULT_CUDA_PATH;
   const cudaBinDir = path.join(cudaRoot, "bin");
@@ -100,6 +154,11 @@ function main() {
       label: "wk-inference sidecar",
       src: path.join(cargoTargetDir, "release", "wk-inference.exe"),
       dest: path.join(binariesDir, `wk-inference-${HOST_TRIPLE}.exe`),
+    },
+    {
+      label: "wk-inference CPU sidecar",
+      src: path.join(cpuTargetDir, "release", "wk-inference.exe"),
+      dest: path.join(binariesDir, `wk-inference-cpu-${HOST_TRIPLE}.exe`),
     },
     ...CUDA_DLLS.map((dll) => ({
       label: `CUDA runtime DLL (${dll})`,
@@ -122,6 +181,11 @@ function main() {
   for (const entry of validated) {
     stageFile(entry);
   }
+
+  await stageModel(path.join(binariesDir, "models", BUNDLED_MODEL.file));
 }
 
-main();
+main().catch((err) => {
+  console.error(`[stage-sidecar] ${err.message}`);
+  process.exit(1);
+});

@@ -4485,7 +4485,7 @@ dependencies = [
 
 [[package]]
 name = "whisperkey-desktop"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "arboard",
  "crossbeam-channel",
@@ -4899,7 +4899,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wk-audio"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -4910,7 +4910,7 @@ dependencies = [
 
 [[package]]
 name = "wk-inference"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "hound",
  "log",
@@ -4920,7 +4920,7 @@ dependencies = [
 
 [[package]]
 name = "wk-protocol"
-version = "0.1.0"
+version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
