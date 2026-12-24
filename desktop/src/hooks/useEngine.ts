@@ -44,6 +44,8 @@ export interface UseEngineResult {
   gameMode: boolean;
   lastTranscript: TranscriptEntry | null;
   finalTranscriptCount: number;
+  lastFinalHadText: boolean;
+  hasResolvedStatus: boolean;
   isPending: boolean;
   loadEngine: () => Promise<void>;
   toggleGameMode: (nextEnabled: boolean) => Promise<void>;
@@ -63,18 +65,25 @@ export function useEngine(): UseEngineResult {
     useState<ModelDownloadEventPayload | null>(null);
   const [gameMode, setGameMode] = useState<boolean>(false);
   const [lastTranscript, setLastTranscript] = useState<TranscriptEntry | null>(null);
-  const [finalTranscriptCount, setFinalTranscriptCount] = useState<number>(0);
+  const [lastFinal, setLastFinal] = useState<{ count: number; hasText: boolean }>({
+    count: 0,
+    hasText: false,
+  });
+  const [hasResolvedStatus, setHasResolvedStatus] = useState<boolean>(false);
   const [isPending, setIsPending] = useState<boolean>(false);
   const utteranceCompleteRef = useRef<boolean>(true);
+  const utteranceHasTextRef = useRef<boolean>(false);
 
   const beginNewUtterance = useCallback(() => {
     utteranceCompleteRef.current = true;
+    utteranceHasTextRef.current = false;
   }, []);
 
   const applyStatusPayload = useCallback((payload: EngineStatusPayload | null | undefined) => {
     if (!payload) return;
     if (isEngineState(payload.state)) {
       setStatus(payload.state);
+      setHasResolvedStatus(true);
       if (payload.state === "downloading") {
         const nextModel = payload.model ?? "model";
         const nextPercent = Math.max(0, Math.min(100, payload.percent ?? 0));
@@ -126,6 +135,10 @@ export function useEngine(): UseEngineResult {
         }
       } catch {
         // Ignore when running outside Tauri runtime (e.g., standalone Vite preview).
+      } finally {
+        if (!cancelled) {
+          setHasResolvedStatus(true);
+        }
       }
 
       try {
@@ -157,14 +170,21 @@ export function useEngine(): UseEngineResult {
           const isFinal = Boolean(event.payload.is_final);
           const shouldStartNew = utteranceCompleteRef.current;
 
+          if (shouldStartNew) {
+            utteranceHasTextRef.current = false;
+          }
+
           if (!chunkText) {
             if (isFinal) {
+              const hadText = utteranceHasTextRef.current;
               utteranceCompleteRef.current = true;
-              setFinalTranscriptCount((c) => c + 1);
+              utteranceHasTextRef.current = false;
+              setLastFinal((prev) => ({ count: prev.count + 1, hasText: hadText }));
             }
             return;
           }
 
+          utteranceHasTextRef.current = true;
           const now = new Date();
           setLastTranscript((prev) => ({
             text:
@@ -177,7 +197,8 @@ export function useEngine(): UseEngineResult {
           }));
           utteranceCompleteRef.current = isFinal;
           if (isFinal) {
-            setFinalTranscriptCount((c) => c + 1);
+            utteranceHasTextRef.current = false;
+            setLastFinal((prev) => ({ count: prev.count + 1, hasText: true }));
           }
         });
         if (cancelled) {
@@ -234,7 +255,9 @@ export function useEngine(): UseEngineResult {
     downloadProgress,
     gameMode,
     lastTranscript,
-    finalTranscriptCount,
+    finalTranscriptCount: lastFinal.count,
+    lastFinalHadText: lastFinal.hasText,
+    hasResolvedStatus,
     isPending,
     loadEngine,
     toggleGameMode,

@@ -11,14 +11,20 @@ export const DEFAULT_HOTKEYS: HotkeysConfig = {
 };
 
 export interface AppConfigSummary {
+  isLoaded: boolean;
+  firstRun: boolean;
+  audioDevice: string;
   hotkeys: HotkeysConfig;
   configuredModel: string;
 }
 
 /**
- * Loads hotkey and model metadata from `get_config` and refreshes on `config-updated`.
+ * Loads app, audio, hotkey, and model metadata from `get_config` and refreshes on `config-updated`.
  */
 export function useAppConfig(): AppConfigSummary {
+  const [isLoaded, setIsLoaded] = useState<boolean>(false);
+  const [firstRun, setFirstRun] = useState<boolean>(false);
+  const [audioDevice, setAudioDevice] = useState<string>("");
   const [hotkeys, setHotkeys] = useState<HotkeysConfig>(DEFAULT_HOTKEYS);
   const [configuredModel, setConfiguredModel] = useState<string>("small");
 
@@ -30,6 +36,8 @@ export function useAppConfig(): AppConfigSummary {
       try {
         const cfg = await invoke<WhispeRRustConfig>("get_config");
         if (!cancelled && cfg) {
+          setFirstRun(Boolean(cfg.app?.first_run));
+          setAudioDevice(cfg.audio?.device ?? "");
           if (cfg.hotkeys) {
             setHotkeys(cfg.hotkeys);
           }
@@ -39,6 +47,10 @@ export function useAppConfig(): AppConfigSummary {
         }
       } catch {
         // Ignore outside Tauri runtime and keep defaults.
+      } finally {
+        if (!cancelled) {
+          setIsLoaded(true);
+        }
       }
     }
 
@@ -66,5 +78,5 @@ export function useAppConfig(): AppConfigSummary {
     };
   }, []);
 
-  return { hotkeys, configuredModel };
+  return { isLoaded, firstRun, audioDevice, hotkeys, configuredModel };
 }

@@ -1,35 +1,83 @@
-import type { SystemInfo } from "../../types/engine";
+import type { SystemInfo, WhispeRRustConfig } from "../../types/engine";
 import { ToggleSwitch } from "./ToggleSwitch";
 
 interface SystemSectionProps {
+  draft: WhispeRRustConfig;
   autostart: boolean;
   systemInfo: SystemInfo | null;
+  updateDraft: (updater: (prev: WhispeRRustConfig) => WhispeRRustConfig) => void;
   setAutostart: (next: boolean) => void;
   openConfigFolder: () => Promise<void>;
+  onShowWelcomeTour: () => void;
 }
 
 export function SystemSection({
+  draft,
   autostart,
   systemInfo,
+  updateDraft,
   setAutostart,
   openConfigFolder,
+  onShowWelcomeTour,
 }: SystemSectionProps) {
   return (
     <div className="space-y-4">
+      <div className="space-y-4 rounded-xl border border-rim bg-deck/45 p-5">
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0">
+            <span className="block text-sm font-medium text-ink">
+              Start WhispeRRust with Windows
+            </span>
+            <p className="mt-0.5 text-[13px] text-mist">
+              Launch automatically in the system tray when you sign in.
+            </p>
+          </div>
+          <ToggleSwitch
+            checked={autostart}
+            label="Start WhispeRRust with Windows"
+            onChange={setAutostart}
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-4 border-t border-rim/70 pt-4">
+          <div className="min-w-0">
+            <span className="block text-sm font-medium text-ink">
+              Load the model when the app starts
+            </span>
+            <p className="mt-0.5 text-[13px] text-mist">
+              Dictation is ready right away. Turn it off to load the model
+              yourself and keep GPU memory free.
+            </p>
+          </div>
+          <ToggleSwitch
+            checked={draft.app.load_on_start}
+            label="Load the model when the app starts"
+            onChange={(next) =>
+              updateDraft((prev) => ({
+                ...prev,
+                app: { ...prev.app, load_on_start: next },
+              }))
+            }
+          />
+        </div>
+      </div>
+
       <div className="flex items-center justify-between gap-4 rounded-xl border border-rim bg-deck/45 p-5">
         <div className="min-w-0">
           <span className="block text-sm font-medium text-ink">
-            Start WhispeRRust with Windows
+            Welcome tour
           </span>
           <p className="mt-0.5 text-[13px] text-mist">
-            Launch automatically in the system tray when you sign in.
+            Walk through the microphone check and dictation shortcuts again.
           </p>
         </div>
-        <ToggleSwitch
-          checked={autostart}
-          label="Start WhispeRRust with Windows"
-          onChange={setAutostart}
-        />
+        <button
+          type="button"
+          onClick={onShowWelcomeTour}
+          className="wk-btn-ghost shrink-0"
+        >
+          Show the welcome tour
+        </button>
       </div>
 
       <div className="space-y-4 rounded-xl border border-rim bg-deck/45 p-5">

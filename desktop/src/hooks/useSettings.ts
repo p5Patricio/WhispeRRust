@@ -60,6 +60,7 @@ export function hasSettingsChanges(
 
   return (
     autostart !== savedAutostart ||
+    draft.app.load_on_start !== savedConfig.app.load_on_start ||
     draft.model.name !== savedConfig.model.name ||
     draft.model.device.toLowerCase() !== savedConfig.model.device.toLowerCase() ||
     draft.transcription.language !== savedConfig.transcription.language ||
@@ -141,9 +142,16 @@ export function useSettings(isOpen: boolean): UseSettingsResult {
         invoke<boolean>("get_autostart"),
         invoke<SystemInfo>("get_system_info"),
       ]);
-      setSavedConfig(cfg);
-      setDraft(cfg);
-      setToggleTextState(formatToggleInput(cfg.hotkeys.toggle));
+      const normalizedCfg: WhispeRRustConfig = {
+        ...cfg,
+        app: {
+          ...cfg.app,
+          load_on_start: cfg.app?.load_on_start ?? true,
+        },
+      };
+      setSavedConfig(normalizedCfg);
+      setDraft(normalizedCfg);
+      setToggleTextState(formatToggleInput(normalizedCfg.hotkeys.toggle));
       setSavedAutostart(autostartEnabled);
       setAutostartState(autostartEnabled);
       setModelsOverview(models);

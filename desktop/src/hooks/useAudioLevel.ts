@@ -11,26 +11,41 @@ const BAR_COUNT = WAVEFORM_BAR_BASE.length;
 const CENTER_INDEX = Math.floor(BAR_COUNT / 2);
 const ZERO_LEVELS = new Array<number>(BAR_COUNT).fill(0);
 
-function scaleRms(rms: number): number {
+export function scaleRms(rms: number): number {
   if (!Number.isFinite(rms) || rms <= 0) {
     return 0;
   }
   return Math.min(1, Math.pow(Math.min(1, rms * 6.5), 0.72));
 }
 
+export interface AudioSignal {
+  levels: number[];
+  level: number;
+}
+
 /**
- * Listens to throttled `audio-level` events while `active && !reducedMotion` and
- * returns 29 normalized bar levels (`0..1`) radiating symmetrically from center.
+ * Listens once to throttled `audio-level` events while `active`, returning
+ * both a scalar normalized level (`0..1`) and 29 symmetrical bar levels.
+ * When `reducedMotion` is true, only the scalar level updates.
  */
-export function useAudioLevel(active: boolean, reducedMotion: boolean): number[] {
+export function useAudioSignal(active: boolean, reducedMotion: boolean): AudioSignal {
   const [levels, setLevels] = useState<number[]>(ZERO_LEVELS);
+  const [level, setLevel] = useState<number>(0);
   const levelsRef = useRef<number[]>(ZERO_LEVELS);
+  const levelRef = useRef<number>(0);
 
   useEffect(() => {
-    if (!active || reducedMotion) {
+    if (!active) {
+      levelsRef.current = ZERO_LEVELS;
+      levelRef.current = 0;
+      setLevels(ZERO_LEVELS);
+      setLevel(0);
+      return;
+    }
+
+    if (reducedMotion) {
       levelsRef.current = ZERO_LEVELS;
       setLevels(ZERO_LEVELS);
-      return;
     }
 
     let cancelled = false;
@@ -43,6 +58,13 @@ export function useAudioLevel(active: boolean, reducedMotion: boolean): number[]
           if (cancelled || !event.payload) return;
           lastEventAt = Date.now();
           const energy = scaleRms(event.payload.rms);
+          levelRef.current = energy;
+          setLevel(energy);
+
+          if (reducedMotion) {
+            return;
+          }
+
           const prev = levelsRef.current;
           const next = new Array<number>(BAR_COUNT);
           next[CENTER_INDEX] = energy;
@@ -78,6 +100,14 @@ export function useAudioLevel(active: boolean, reducedMotion: boolean): number[]
       if (Date.now() - lastEventAt < 90) {
         return;
       }
+      if (levelRef.current >= 0.01) {
+        const nextLevel = levelRef.current < 0.02 ? 0 : levelRef.current * 0.65;
+        levelRef.current = nextLevel;
+        setLevel(nextLevel);
+      }
+      if (reducedMotion) {
+        return;
+      }
       const prev = levelsRef.current;
       if (prev.every((v) => v < 0.01)) {
         return;
@@ -92,8 +122,17 @@ export function useAudioLevel(active: boolean, reducedMotion: boolean): number[]
       unlisten?.();
       clearInterval(decayId);
       levelsRef.current = ZERO_LEVELS;
+      levelRef.current = 0;
     };
   }, [active, reducedMotion]);
 
-  return levels;
+  return { levels, level };
+}
+
+/**
+ * Listens to throttled `audio-level` events while `active && !reducedMotion` and
+ * returns 29 normalized bar levels (`0..1`) radiating symmetrically from center.
+ */
+export function useAudioLevel(active: boolean, reducedMotion: boolean): number[] {
+  return useAudioSignal(active && !reducedMotion, false).levels;
 }

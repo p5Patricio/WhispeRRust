@@ -7,13 +7,17 @@ import {
   type KeycapVisualState,
 } from "./components/HoldToTalkButton";
 import { formatHotkey, HotkeyHint } from "./components/HotkeyHint";
-import { SettingsView } from "./components/SettingsView";
+import {
+  type PendingNavigationTarget,
+  SettingsView,
+} from "./components/SettingsView";
 import {
   type AppView,
   isSettingsView,
   Sidebar,
 } from "./components/Sidebar";
 import { TranscriptCard } from "./components/TranscriptCard";
+import { WelcomeTour } from "./components/welcome/WelcomeTour";
 import { useAppConfig } from "./hooks/useAppConfig";
 import { useEngine } from "./hooks/useEngine";
 import { useGpuMemory } from "./hooks/useGpuMemory";
@@ -39,9 +43,10 @@ interface DictatePresentation {
 
 export function App() {
   const [activeView, setActiveView] = useState<AppView>("dictate");
-  const [pendingNavigation, setPendingNavigation] = useState<
-    "dictate" | "history" | null
-  >(null);
+  const [pendingNavigation, setPendingNavigation] =
+    useState<PendingNavigationTarget | null>(null);
+  const [tourDismissed, setTourDismissed] = useState<boolean>(false);
+  const [manualTourOpen, setManualTourOpen] = useState<boolean>(false);
 
   const {
     status,
@@ -52,6 +57,8 @@ export function App() {
     gameMode,
     lastTranscript,
     finalTranscriptCount,
+    lastFinalHadText,
+    hasResolvedStatus,
     isPending,
     loadEngine,
     toggleGameMode,
@@ -82,9 +89,16 @@ export function App() {
     clearHistory,
   } = useHistory();
 
-  const { hotkeys, configuredModel } = useAppConfig();
-  const gpuMemory = useGpuMemory(activeView === "dictate", status);
-  const settingsOpen = isSettingsView(activeView);
+  const {
+    isLoaded: configLoaded,
+    firstRun,
+    audioDevice,
+    hotkeys,
+    configuredModel,
+  } = useAppConfig();
+  const isTourOpen = configLoaded && (manualTourOpen || (firstRun && !tourDismissed));
+  const gpuMemory = useGpuMemory(!isTourOpen && activeView === "dictate", status);
+  const settingsOpen = configLoaded && !isTourOpen && isSettingsView(activeView);
   const settings = useSettings(settingsOpen);
 
   useEffect(() => {
@@ -101,6 +115,7 @@ export function App() {
       try {
         const fn = await listen("open-settings", () => {
           if (!cancelled) {
+            setManualTourOpen(false);
             setPendingNavigation(null);
             setActiveView("model");
           }
@@ -141,11 +156,13 @@ export function App() {
         tone: "mist",
         statusLabel: "Model not loaded",
         statusSubtitle: gameMode
-          ? "Game Mode is on: the GPU is free"
+          ? gpu === false
+            ? "Game Mode is on: memory is free"
+            : "Game Mode is on: the GPU is free"
           : "Load the model to start dictating",
         keycapState: "off",
         heading: "Load the model to start dictating",
-        body: `Loading takes about one second. ${pttLabel} works as soon as it is ready.`,
+        body: `Loading takes a moment. ${pttLabel} works as soon as it is ready.`,
         showLoadCta: true,
       };
     }
@@ -276,11 +293,22 @@ export function App() {
     setActiveView(nextView);
   };
 
+  const handleOpenWelcomeTour = () => {
+    if (isSettingsView(activeView) && settings.isDirty) {
+      setPendingNavigation("welcome");
+      return;
+    }
+    setPendingNavigation(null);
+    setManualTourOpen(true);
+  };
+
   const handleDiscardAndNavigate = () => {
     const target = pendingNavigation;
     settings.resetDraft();
     setPendingNavigation(null);
-    if (target) {
+    if (target === "welcome") {
+      setManualTourOpen(true);
+    } else if (target) {
       setActiveView(target);
     }
   };
@@ -289,10 +317,55 @@ export function App() {
     const target = pendingNavigation;
     const saved = await settings.save();
     setPendingNavigation(null);
-    if (saved && target) {
+    if (!saved || !target) {
+      return;
+    }
+    if (target === "welcome") {
+      setManualTourOpen(true);
+    } else {
       setActiveView(target);
     }
   };
+
+  const handleExitWelcomeTour = (reason: "complete" | "skip") => {
+    setTourDismissed(true);
+    setManualTourOpen(false);
+    if (reason === "complete") {
+      setActiveView("dictate");
+    }
+  };
+
+  if (!configLoaded) {
+    return <div className="h-screen w-screen bg-night" />;
+  }
+
+  if (isTourOpen) {
+    return (
+      <WelcomeTour
+        isFirstRun={firstRun}
+        engineStatus={status}
+        hasResolvedEngineStatus={hasResolvedStatus}
+        engineModel={model}
+        configuredModel={configuredModel}
+        gpu={gpu}
+        engineError={error}
+        downloadProgress={downloadProgress}
+        engineIsPending={isPending}
+        loadEngine={loadEngine}
+        isRecording={isRecording}
+        isTranscribing={isTranscribing}
+        recordingMode={recordingMode}
+        wasCancelled={wasCancelled}
+        recordingError={recordingError}
+        finalTranscriptCount={finalTranscriptCount}
+        lastFinalHadText={lastFinalHadText}
+        clearRecordingError={clearRecordingError}
+        hotkeys={hotkeys}
+        configuredAudioDevice={audioDevice}
+        onExit={handleExitWelcomeTour}
+      />
+    );
+  }
 
   return (
     <div className="grid h-screen w-screen grid-cols-[220px_1fr] overflow-hidden bg-night text-ink select-none">
@@ -418,6 +491,7 @@ export function App() {
             pendingNavigation={pendingNavigation}
             onSaveAndNavigate={handleSaveAndNavigate}
             onDiscardAndNavigate={handleDiscardAndNavigate}
+            onShowWelcomeTour={handleOpenWelcomeTour}
           />
         ) : null}
       </main>

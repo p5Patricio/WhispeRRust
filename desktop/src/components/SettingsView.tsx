@@ -32,12 +32,15 @@ const SECTION_META: Record<
   },
 };
 
+export type PendingNavigationTarget = "dictate" | "history" | "welcome";
+
 export interface SettingsViewProps {
   section: SettingsTab;
   settings: UseSettingsResult;
-  pendingNavigation: "dictate" | "history" | null;
+  pendingNavigation: PendingNavigationTarget | null;
   onSaveAndNavigate: () => Promise<void>;
   onDiscardAndNavigate: () => void;
+  onShowWelcomeTour: () => void;
 }
 
 export function SettingsView({
@@ -46,6 +49,7 @@ export function SettingsView({
   pendingNavigation,
   onSaveAndNavigate,
   onDiscardAndNavigate,
+  onShowWelcomeTour,
 }: SettingsViewProps) {
   const [resetSignal, setResetSignal] = useState(0);
 
@@ -147,10 +151,13 @@ export function SettingsView({
               <OverlaySection draft={draft} updateDraft={updateDraft} />
             ) : (
               <SystemSection
+                draft={draft}
                 autostart={autostart}
                 systemInfo={systemInfo}
+                updateDraft={updateDraft}
                 setAutostart={setAutostart}
                 openConfigFolder={openConfigFolder}
+                onShowWelcomeTour={onShowWelcomeTour}
               />
             )}
           </div>

@@ -86,6 +86,7 @@ export interface HotkeysConfig {
 export interface WhispeRRustConfig {
   app: {
     first_run: boolean;
+    load_on_start: boolean;
   };
   model: {
     name: string;
