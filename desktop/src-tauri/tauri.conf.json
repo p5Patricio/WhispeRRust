@@ -54,7 +54,8 @@
       "webviewInstallMode": { "type": "embedBootstrapper" },
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["English", "Spanish"]
+        "languages": ["English", "Spanish"],
+        "installerHooks": "nsis/hooks.nsh"
       }
     },
     "icon": [
