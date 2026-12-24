@@ -7,4 +7,8 @@ CUDA_PATH_V12_9 = "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
 CMAKE_CUDA_ARCHITECTURES = "50-virtual;61-virtual;75-real;86-real;89-real;120"
 # Do not tune ggml to the build machine; AVX2 becomes the CPU baseline.
 GGML_NATIVE = "OFF"
+# The cmake crate drops /O2 from Release builds with the Visual Studio generator,
+# which leaves the C++ engine unoptimized. Set the Release flags explicitly.
+CMAKE_C_FLAGS_RELEASE = "/MD /O2 /Ob2 /DNDEBUG"
+CMAKE_CXX_FLAGS_RELEASE = "/MD /O2 /Ob2 /DNDEBUG"
 CMAKE = "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe"
