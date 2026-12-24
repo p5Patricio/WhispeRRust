@@ -15,14 +15,14 @@ const STEPS = [
   {
     label: 'Paso 1',
     title: 'Descarga y ejecuta el instalador',
-    text: 'Instalador NSIS de ~470 MB (incluye las librerías del runtime CUDA). Requiere Windows 10 u 11 de 64 bits y una GPU NVIDIA. Sin cuentas ni registro.',
+    text: 'Pesa ~1 GB porque incluye el modelo de Whisper y las librerías de CUDA. Para Windows 10 u 11 de 64 bits. Sin cuentas, registro ni permisos de administrador.',
     image: null,
     alt: '',
   },
   {
     label: 'Paso 2',
-    title: 'Primer arranque: modelo automático para tu GPU',
-    text: 'Al abrirse elige el modelo según tu VRAM y lo descarga bajo demanda desde Hugging Face en ~/.whisperkey/models. Desde la barra lateral ajustas Model, Audio, Hotkeys, Overlay y System.',
+    title: 'Primer arranque: listo para dictar',
+    text: 'Al abrirse carga el modelo incluido y un recorrido corto te deja probar el micrófono y tu primer dictado. Desde la barra lateral ajustas Model, Audio, Hotkeys, Overlay y System.',
     image: appSettings,
     alt: 'Pantalla de ajustes de modelo en WhispeRRust con selección de modelo Whisper, dispositivo CUDA, idioma y prompt inicial',
   },
@@ -40,7 +40,7 @@ export default function StepsSection({ version, downloadUrl }: StepsSectionProps
     <section id="empezar" className="section" aria-labelledby="steps-title">
       <div className="container">
         <div className="section__head">
-          <SectionHeading id="steps-title" eyebrow="Instalación" title="Instalar, elegir modelo y hablar." />
+          <SectionHeading id="steps-title" eyebrow="Instalación" title="Instalar, abrir y hablar." />
         </div>
 
         <ol className="steps">
@@ -68,7 +68,7 @@ export default function StepsSection({ version, downloadUrl }: StepsSectionProps
                   <FileDown size={32} strokeWidth={1.5} aria-hidden="true" />
                   <div>
                     <strong>WhispeRRust · Setup NSIS (.exe)</strong>
-                    <span>~470 MB · {version} · Windows 10/11 64-bit · NVIDIA CUDA</span>
+                    <span>~1 GB · {version} · Windows 10/11 64-bit · NVIDIA o CPU</span>
                   </div>
                 </CutCard>
               )}

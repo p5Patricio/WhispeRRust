@@ -5,11 +5,11 @@ import './ComparisonSection.css';
 
 const ROWS = [
   ['Privacidad del audio', '100 % local, nada sale de tu equipo', 'Audio enviado a servidores externos'],
-  ['Funcionamiento sin conexión', 'Totalmente offline tras descargar el modelo', 'Requiere internet siempre'],
+  ['Funcionamiento sin conexión', 'Totalmente offline desde la instalación', 'Requiere internet siempre'],
   ['Costo y código', 'Gratis y abierto bajo licencia MIT', 'Suele requerir suscripción y código cerrado'],
   ['Spanglish técnico', 'Bilingüe ES/EN con detección automática y prompt inicial', 'Suele fallar al alternar idiomas'],
   ['Gestión de recursos', 'Game Mode libera toda la VRAM con un interruptor', 'Sujeto a límites y cuotas del servicio'],
-  ['Requisito actual', 'Windows 10/11 64-bit con GPU NVIDIA (CUDA)', 'Cualquier equipo con conexión'],
+  ['Requisito actual', 'Windows 10/11 64-bit; GPU NVIDIA recomendada', 'Cualquier equipo con conexión'],
 ];
 
 export default function ComparisonSection() {

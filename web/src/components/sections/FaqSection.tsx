@@ -6,11 +6,11 @@ import './FaqSection.css';
 const QUESTIONS = [
   {
     q: '¿Necesito una GPU NVIDIA para usar WhispeRRust?',
-    a: 'Sí. Esta versión requiere una GPU NVIDIA con CUDA; el soporte solo CPU está planificado y todavía no está disponible. Si tu equipo no tiene GPU NVIDIA, revisa las opciones secundarias más abajo.',
+    a: 'No, pero se nota. Con una GPU NVIDIA (GTX 900 o posterior) la transcripción usa CUDA. Sin ella, WhispeRRust usa el procesador automáticamente: funciona igual, pero cada dictado tarda más.',
   },
   {
-    q: '¿Por qué el instalador pesa alrededor de 470 MB?',
-    a: 'Porque el instalador NSIS empaqueta las librerías del runtime CUDA necesarias para ejecutar whisper-rs en tu GPU sin instalar dependencias aparte. Los modelos se descargan bajo demanda desde Hugging Face.',
+    q: '¿Por qué el instalador pesa alrededor de 1 GB?',
+    a: 'Porque trae todo lo necesario: el modelo small de Whisper y las librerías de CUDA. Después de instalarlo no hace falta descargar nada más para empezar a dictar.',
   },
   {
     q: '¿Qué modelos puedo usar y dónde se guardan?',

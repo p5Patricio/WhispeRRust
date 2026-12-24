@@ -4,7 +4,7 @@
 
 # WhispeRRust
 
-Dictado por voz 100% local para Windows, escrito en Rust. Mantenés una tecla, hablás, soltás, y el texto aparece donde está tu cursor. Whisper corre en tu propia GPU: tu voz nunca sale de tu equipo.
+Dictado por voz 100% local para Windows, escrito en Rust. Mantenés una tecla, hablás, soltás, y el texto aparece donde está tu cursor. Whisper corre en tu propio equipo, con GPU NVIDIA o solo con el procesador: tu voz nunca sale de ahí.
 
 ![Rust](https://img.shields.io/badge/rust-stable-orange)
 ![Tauri](https://img.shields.io/badge/tauri-2-blue)
@@ -27,11 +27,11 @@ Dictado por voz 100% local para Windows, escrito en Rust. Mantenés una tecla, h
 
 ## Instalación
 
-**Requisitos:** Windows 10 u 11 de 64 bits y una GPU NVIDIA con CUDA. El soporte solo-CPU está planeado; mientras tanto, mirá [Versiones anteriores](#versiones-anteriores-python).
+**Requisitos:** Windows 10 u 11 de 64 bits y un procesador con AVX2 (casi todos desde 2015). Con una GPU NVIDIA (GTX 900 o posterior) transcribe con CUDA; sin ella usa el procesador, más lento.
 
-1. Descargá `WhispeRRust_<versión>_x64-setup.exe` desde el [último release](https://github.com/p5Patricio/WhisperKey/releases/latest). Pesa unos 470 MB porque incluye las librerías de CUDA.
-2. Ejecutalo.
-3. En el primer arranque, WhispeRRust elige el modelo según tu VRAM y lo descarga de Hugging Face a `~/.whisperkey/models`.
+1. Descargá `WhispeRRust_<versión>_x64-setup.exe` desde el [último release](https://github.com/p5Patricio/WhisperKey/releases/latest). Pesa unos 1 GB porque incluye el modelo `small` de Whisper y las librerías de CUDA.
+2. Ejecutalo. No pide permisos de administrador. El instalador todavía no está firmado: si aparece SmartScreen, elegí **Más información** y **Ejecutar de todas formas**.
+3. Al abrirse carga el modelo incluido, sin descargar nada, y un recorrido corto te deja probar el micrófono y tu primer dictado.
 
 ¿Venís de la versión Python? WhispeRRust importa una sola vez tu `%APPDATA%\WhisperKey\config.toml` y reutiliza los modelos que ya descargaste. Desinstalá la versión Python para que las dos apps no compitan por las mismas teclas.
 
@@ -47,7 +47,9 @@ Todas las teclas se cambian en **Hotkeys**. La configuración vive en la barra l
 
 ### Modelos
 
-`auto` elige por VRAM: menos de 4 GB `tiny`, de 4 a 6 `base`, de 6 a 10 `small`, de 10 a 16 `medium` y 16 o más `large-v3`. También podés elegir `large-v1`, `large-v2` o `large-v3-turbo`. Los modelos se descargan bajo demanda.
+El instalador incluye `small`, y `auto` lo usa mientras no tengas descargado el recomendado para tu GPU. La recomendación depende de la VRAM: menos de 4 GB `tiny`, de 4 a 6 `base`, de 6 a 10 `small`, de 10 a 16 `medium` y 16 o más `large-v3`. También podés elegir `large-v1`, `large-v2` o `large-v3-turbo`. Los demás modelos se descargan de Hugging Face a `~/.whisperkey/models` cuando los elegís.
+
+En **Model > Compute device**, `Auto` usa CUDA y pasa al procesador si no hay GPU NVIDIA o si CUDA falla. `CUDA` y `CPU` fuerzan uno de los dos.
 
 ## Arquitectura
 
@@ -58,7 +60,7 @@ desktop/
 └── crates/
     ├── wk-protocol/     Mensajes NDJSON entre la app y el proceso de inferencia
     ├── wk-audio/        Captura con cpal, VAD por RMS y segmentación del dictado
-    └── wk-inference/    Sidecar con whisper-rs (CUDA) que transcribe
+    └── wk-inference/    Sidecar con whisper-rs que transcribe (variantes CUDA y CPU)
 ```
 
 - **Sidecar residente.** El modelo vive en un proceso aparte (`wk-inference`) que habla NDJSON por stdin/stdout. Está dentro de un Win32 Job Object, así que si la app se cierra o crashea, Windows lo mata y libera la VRAM.
@@ -76,7 +78,7 @@ pnpm install
 pnpm tauri build
 ```
 
-El instalador queda en `desktop\target\release\bundle\nsis\`. `pnpm tauri build` compila el sidecar y copia las DLL de CUDA (`pnpm stage:sidecar`).
+El instalador queda en `desktop\target\release\bundle\nsis\`. `pnpm tauri build` compila los dos sidecars (CUDA y solo CPU), copia las DLL de CUDA y agrega el modelo `small` verificando su SHA-256 (`pnpm stage:sidecar`).
 
 Tests:
 
@@ -88,7 +90,7 @@ pnpm build
 
 ## Versiones anteriores (Python)
 
-WhispeRRust reemplaza a WhisperKey, la versión original en Python. Las versiones Python siguen disponibles como opciones secundarias, por ejemplo para equipos sin GPU NVIDIA:
+WhispeRRust reemplaza a WhisperKey, la versión original en Python. Las versiones Python siguen disponibles como opciones secundarias:
 
 | Versión | Motor | Código |
 |---|---|---|
@@ -97,4 +99,4 @@ WhispeRRust reemplaza a WhisperKey, la versión original en Python. Las versione
 
 ## Licencia
 
-MIT.
+[MIT](LICENSE). Los componentes de terceros que incluye el instalador están en [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

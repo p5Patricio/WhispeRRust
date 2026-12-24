@@ -28,8 +28,8 @@ export default function SecondaryVersionsSection() {
           <SectionHeading
             id="secondary-title"
             eyebrow="Opciones secundarias"
-            title="¿Sin GPU NVIDIA o buscas las versiones anteriores?"
-            description="WhispeRRust (Rust) es el producto principal del repositorio. Si tu equipo no tiene GPU NVIDIA con CUDA o prefieres las versiones anteriores, siguen disponibles en sus propias ramas:"
+            title="¿Buscas las versiones anteriores?"
+            description="WhispeRRust (Rust) es el producto principal del repositorio. Si prefieres las versiones anteriores en Python, siguen disponibles en sus propias ramas:"
           />
         </div>
 

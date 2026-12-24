@@ -16,7 +16,14 @@ installers in the v1.x releases.
   system beeps, which could end in a click.
 - Settings live in the main sidebar; history has search and day groups.
 - The Python config is imported once and downloaded models are reused.
-- Requires an NVIDIA GPU with CUDA for now; CPU-only support is planned.
+- The installer includes the `small` Whisper model and loads it on start, so the
+  first dictation needs no download and no internet connection.
+- NVIDIA GPUs from the GTX 900 series on use CUDA. PCs without one, or where CUDA
+  fails to start, use a CPU engine automatically. The compute device setting is
+  now honored.
+- A short welcome tour checks the microphone and walks through a first dictation.
+- The microphone can be changed without restarting the app.
+- Faster engine: whisper.cpp was being built without compiler optimizations.
 
 ## v1.4.3 — The indicator sits on the taskbar again
 

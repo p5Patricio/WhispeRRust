@@ -26,7 +26,7 @@ export default function HeroSection({ version, downloadUrl }: HeroSectionProps) 
         <Waveform mode="still" size="lg" className="hero__wave" />
 
         <p className="hero__lead">
-          Aplicación nativa de escritorio para Windows hecha en Rust con Tauri 2 y whisper-rs sobre CUDA. Habla en
+          Aplicación nativa de escritorio para Windows hecha en Rust con Tauri 2 y whisper-rs. Habla en
           español, inglés o Spanglish técnico y el texto se pega donde está tu cursor, 100 % offline.
         </p>
 
@@ -41,14 +41,14 @@ export default function HeroSection({ version, downloadUrl }: HeroSectionProps) 
 
         <ul className="hero__facts mono-label">
           <li>Windows 10 y 11 · 64 bits</li>
-          <li>Requiere GPU NVIDIA (CUDA)</li>
-          <li>Instalador NSIS (~470 MB)</li>
+          <li>GPU NVIDIA o solo CPU</li>
+          <li>Modelo de voz incluido</li>
           <li>Licencia MIT</li>
         </ul>
 
         <p className="hero__note">
-          El soporte solo CPU está planificado y aún no está disponible.{' '}
-          <a href="#otras-versiones">¿Sin GPU NVIDIA? Ver opciones anteriores</a>
+          Con GPU NVIDIA transcribe más rápido; sin ella usa el procesador.{' '}
+          <a href="#otras-versiones">Ver versiones anteriores</a>
         </p>
 
         <CutCard flat className="hero__product">

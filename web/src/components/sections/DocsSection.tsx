@@ -16,12 +16,12 @@ const DOCS = [
   {
     icon: Brain,
     title: 'Modelos en ~/.whisperkey/models',
-    text: 'Auto elige por VRAM entre tiny, base, small, medium y large-v3; también incluye large-v3-turbo y large-v1/v2, descargados desde Hugging Face bajo demanda.',
+    text: 'El instalador incluye small. También puedes elegir tiny, base, medium, large-v3-turbo y large-v1/v2/v3, que se descargan desde Hugging Face cuando los seleccionas.',
   },
   {
     icon: Layers,
     title: 'Arquitectura en Rust',
-    text: 'Tauri 2 e interfaz React/TypeScript, audio con cpal y sidecar wk-inference con whisper-rs (CUDA) por NDJSON dentro de un Win32 Job Object.',
+    text: 'Tauri 2 e interfaz React/TypeScript, audio con cpal y sidecar wk-inference con whisper-rs (CUDA o CPU) por NDJSON dentro de un Win32 Job Object.',
   },
   {
     icon: Settings,
@@ -30,8 +30,8 @@ const DOCS = [
   },
   {
     icon: Cpu,
-    title: 'Requisitos y estado de CPU',
-    text: 'Windows 10 y 11 de 64 bits con GPU NVIDIA y CUDA. El soporte para equipos sin GPU NVIDIA (solo CPU) está planificado, todavía no disponible.',
+    title: 'Requisitos',
+    text: 'Windows 10 y 11 de 64 bits y un procesador con AVX2. Con GPU NVIDIA (GTX 900 o posterior) usa CUDA; sin ella transcribe con el procesador, más lento.',
   },
   {
     icon: Terminal,
