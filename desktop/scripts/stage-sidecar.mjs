@@ -32,13 +32,14 @@ const BUNDLED_MODEL = {
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(scriptDir, "..");
 
-function buildSidecar(label, targetDir, extraArgs = []) {
+function buildSidecar(label, targetDir, extraArgs = [], extraEnv = {}) {
   console.log(`[stage-sidecar] Building wk-inference (${label}) in release mode...`);
   const result = spawnSync(
     "cargo",
     ["build", "--release", "-p", "wk-inference", "--target-dir", targetDir, ...extraArgs],
     {
       cwd: desktopDir,
+      env: { ...process.env, ...extraEnv },
       stdio: "inherit",
       shell: false,
     },
@@ -139,7 +140,8 @@ async function main() {
   const cpuTargetDir = path.join(cargoTargetDir, "cpu");
 
   buildSidecar("CUDA", cargoTargetDir);
-  buildSidecar("CPU", cpuTargetDir, ["--no-default-features"]);
+  // llamafile kernels speed up the f16 matrix products that dominate CPU inference.
+  buildSidecar("CPU", cpuTargetDir, ["--no-default-features"], { GGML_LLAMAFILE: "ON" });
 
   const cudaRoot = process.env.CUDA_PATH || process.env.CUDA_PATH_V12_9 || DEFAULT_CUDA_PATH;
   const cudaBinDir = path.join(cudaRoot, "bin");

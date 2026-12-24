@@ -6,7 +6,7 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 use crate::logging;
 
-/// 1.1 seconds of 16 kHz mono silence used to warm up whisper kernels before reporting `ready`.
+/// 1.1 seconds of 16 kHz mono silence used to warm up GPU kernels before reporting `ready`.
 const WARMUP_SAMPLES: usize = 17_600;
 
 /// Error message returned when the host x86/x86_64 processor lacks AVX2 or FMA support.
@@ -19,6 +19,37 @@ pub(crate) fn compute_thread_count(using_cuda: bool, available_parallelism: usiz
     } else {
         (available_parallelism / 2).clamp(2, 8) as i32
     }
+}
+
+/// Number of 16 kHz samples per whisper encoder context frame.
+const SAMPLES_PER_AUDIO_CTX_FRAME: usize = 320;
+
+/// Extra context frames added beyond the audio length.
+const AUDIO_CTX_MARGIN_FRAMES: usize = 64;
+
+/// Context frame alignment granularity on CPU.
+const AUDIO_CTX_ROUNDING: usize = 64;
+
+/// Minimum CPU `audio_ctx`. whisper.cpp runs language detection with the context size
+/// of the previous call, so a very small value would hurt the next dictation.
+const AUDIO_CTX_MIN: usize = 512;
+
+/// Maximum `audio_ctx` (whisper's full 30 s context).
+const AUDIO_CTX_MAX: usize = 1500;
+
+/// Computes the whisper encoder `audio_ctx` for a dictation.
+/// Returns `0` (full context) when CUDA is in use; on CPU sizes the context to cover
+/// `sample_count` plus margin, rounded up to a multiple of 64 and clamped to `512..=1500`.
+fn audio_ctx_for(using_cuda: bool, sample_count: usize) -> i32 {
+    if using_cuda {
+        return 0;
+    }
+    let frames = sample_count.div_ceil(SAMPLES_PER_AUDIO_CTX_FRAME);
+    let with_margin = frames.saturating_add(AUDIO_CTX_MARGIN_FRAMES);
+    let rounded = with_margin
+        .div_ceil(AUDIO_CTX_ROUNDING)
+        .saturating_mul(AUDIO_CTX_ROUNDING);
+    rounded.clamp(AUDIO_CTX_MIN, AUDIO_CTX_MAX) as i32
 }
 
 fn check_cpu_features_with(avx2_and_fma_supported: bool) -> Result<(), String> {
@@ -74,6 +105,7 @@ struct LoadedModel {
     state: WhisperState,
     _ctx: WhisperContext,
     params_template: FullParams<'static, 'static>,
+    using_cuda: bool,
 }
 
 /// Real `whisper-rs` inference engine holding one resident context and state.
@@ -177,11 +209,14 @@ impl InferenceEngine for WhisperEngine {
             n_threads,
         );
 
-        // Warm up kernels and verify the active backend succeeds before reporting ready.
-        let warmup_silence = vec![0.0_f32; WARMUP_SAMPLES];
-        state
-            .full(params_template.clone(), &warmup_silence)
-            .map_err(|e| format!("whisper warm-up inference failed: {e}"))?;
+        if gpu {
+            // Warm up GPU kernels and catch a broken CUDA backend before reporting ready.
+            // Skipped on CPU, where warm-up adds ~9 s to every load with no kernels to compile.
+            let warmup_silence = vec![0.0_f32; WARMUP_SAMPLES];
+            state
+                .full(params_template.clone(), &warmup_silence)
+                .map_err(|e| format!("whisper warm-up inference failed: {e}"))?;
+        }
 
         let model = path
             .file_name()
@@ -193,6 +228,7 @@ impl InferenceEngine for WhisperEngine {
             state,
             _ctx: ctx,
             params_template,
+            using_cuda: gpu,
         });
 
         Ok(LoadInfo { gpu, model })
@@ -219,9 +255,11 @@ impl InferenceEngine for WhisperEngine {
             return Ok(String::new());
         }
 
+        let mut params = model.params_template.clone();
+        params.set_audio_ctx(audio_ctx_for(model.using_cuda, samples.len()));
         model
             .state
-            .full(model.params_template.clone(), samples)
+            .full(params, samples)
             .map_err(|e| format!("whisper inference failed: {e}"))?;
 
         let mut text = String::new();
@@ -267,5 +305,32 @@ mod tests {
             check_cpu_features_with(false),
             Err("This PC's processor is not supported: AVX2 is required.".to_string())
         );
+    }
+
+    #[test]
+    fn audio_ctx_for_returns_zero_for_cuda() {
+        for samples in [0, WARMUP_SAMPLES, 16_000 * 12, 16_000 * 30, 16_000 * 60] {
+            assert_eq!(audio_ctx_for(true, samples), 0);
+        }
+    }
+
+    #[test]
+    fn audio_ctx_for_clamps_and_rounds_for_cpu() {
+        assert_eq!(audio_ctx_for(false, 0), 512);
+        assert_eq!(audio_ctx_for(false, WARMUP_SAMPLES), 512);
+        assert_eq!(audio_ctx_for(false, 16_000 * 3), 512);
+
+        let twelve_secs_samples = 16_000 * 12;
+        let ctx_12s = audio_ctx_for(false, twelve_secs_samples);
+        assert_eq!(ctx_12s, 704);
+        assert_eq!(ctx_12s % AUDIO_CTX_ROUNDING as i32, 0);
+        assert!(
+            ctx_12s
+                >= (twelve_secs_samples.div_ceil(SAMPLES_PER_AUDIO_CTX_FRAME)
+                    + AUDIO_CTX_MARGIN_FRAMES) as i32
+        );
+
+        assert_eq!(audio_ctx_for(false, 16_000 * 30), 1500);
+        assert_eq!(audio_ctx_for(false, 16_000 * 45), 1500);
     }
 }
