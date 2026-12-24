@@ -1,0 +1,27 @@
+WhispeRRust includes the following third-party components.
+
+whisper.cpp and ggml
+  Copyright (c) 2023-2026 The ggml authors. MIT License.
+  https://github.com/ggml-org/whisper.cpp
+
+Whisper model weights (ggml-small.bin)
+  Copyright (c) 2022 OpenAI. MIT License.
+  Converted to the ggml format by the whisper.cpp project.
+  https://github.com/openai/whisper
+
+NVIDIA CUDA runtime libraries (cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll)
+  Copyright (c) NVIDIA Corporation. This software contains source code provided
+  by NVIDIA Corporation. Redistributed under the NVIDIA CUDA Toolkit End User
+  License Agreement.
+  https://docs.nvidia.com/cuda/eula/
+
+Microsoft Visual C++ runtime libraries (msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll)
+  Copyright (c) Microsoft Corporation. Redistributed under the Microsoft
+  Visual Studio license terms.
+
+Tauri, whisper-rs, cpal, React and the other open source packages listed in
+desktop/Cargo.lock and desktop/pnpm-lock.yaml are used under their own licenses
+(mostly MIT and Apache-2.0).
+
+The MIT License text that applies to the MIT components above is the same as in
+the LICENSE file, under the copyright notices given here.
