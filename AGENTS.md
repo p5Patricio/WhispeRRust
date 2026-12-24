@@ -32,7 +32,7 @@ Este documento define la arquitectura, normas y directrices operativas que **tod
    - `injection.rs`, `text_clean.rs`: limpieza de marcadores de no-voz y pegado con `arboard` + `SendInput` (`Ctrl+V`), restaurando el portapapeles.
    - `config.rs`, `settings.rs`: `%APPDATA%\WhispeRRust\config.toml`, con importación única de `%APPDATA%\WhisperKey\config.toml` (versión Python) y escritura atómica.
    - `models.rs`, `resolver.rs`: selección automática por VRAM (`nvidia-smi`) y descarga desde Hugging Face a `~/.whisperkey/models` (compartida con la versión Python).
-   - `tray.rs`, `overlay.rs`, `sounds.rs`, `history.rs`, `autostart.rs`: bandeja, píldora flotante sin foco, sonidos, historial `~/.whisperkey/history.jsonl` y `HKCU\...\Run` (valor `WhispeRRust`).
+   - `tray.rs`, `overlay.rs`, `sounds.rs`, `history.rs`, `autostart.rs`: bandeja, píldora flotante sin foco, sonidos (WAV de `src-tauri/sounds/`, generados con `scripts/generate_sounds.py`), historial `~/.whisperkey/history.jsonl` y `HKCU\...\Run` (valor `WhispeRRust`).
 5. **UI (`desktop/src`):** React + TypeScript + Tailwind v4. Dos entradas de Vite: la ventana principal (`index.html`) y el overlay (`overlay.html`).
 
 ---
@@ -46,7 +46,7 @@ WhisperKey/
 │   ├── crates/     wk-protocol, wk-audio, wk-inference
 │   ├── src/        UI React (ventana principal y overlay)
 │   ├── src-tauri/  App Tauri (Rust), íconos y configuración del bundle
-│   └── scripts/    stage-sidecar.mjs (sidecar + DLL de CUDA), generate_icons.py
+│   └── scripts/    stage-sidecar.mjs (sidecar + DLL de CUDA), generate_icons.py, generate_sounds.py
 ├── docs/           Landing compilada (GitHub Pages). No se edita a mano
 ├── web/            Código de la landing (Vite + React, pnpm); compila a docs/
 ├── odd/            Documentos de features (specs, tareas y bitácora)

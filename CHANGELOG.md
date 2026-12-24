@@ -12,6 +12,8 @@ installers in the v1.x releases.
   longer cut the text. Long dictations are split at a real pause.
 - Quick or silent presses are discarded without running the model.
 - Game Mode frees all VRAM with one switch.
+- New notification sounds: soft synthesized cues that fade to silence replace the
+  system beeps, which could end in a click.
 - Settings live in the main sidebar; history has search and day groups.
 - The Python config is imported once and downloaded models are reused.
 - Requires an NVIDIA GPU with CUDA for now; CPU-only support is planned.

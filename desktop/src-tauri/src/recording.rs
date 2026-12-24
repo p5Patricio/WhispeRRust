@@ -903,7 +903,7 @@ mod tests {
             run_injection_loop_with_outcomes, Clipboard, Clock, InjectionError, PasteKeys,
         };
         use crate::overlay::{OverlayClock, OverlayState, OverlayStateMachine};
-        use crate::sounds::{Beeper, SoundController};
+        use crate::sounds::{CueOutput, SoundController, SoundCue};
 
         struct RecordingPaste(Vec<String>, Arc<Mutex<Option<String>>>);
         impl PasteKeys for RecordingPaste {
@@ -930,10 +930,10 @@ mod tests {
             }
         }
         #[derive(Clone, Default)]
-        struct VecBeeper(Arc<Mutex<Vec<(u32, u32)>>>);
-        impl Beeper for VecBeeper {
-            fn beep(&mut self, f: u32, d: u32) {
-                self.0.lock().unwrap().push((f, d));
+        struct VecCueOutput(Arc<Mutex<Vec<SoundCue>>>);
+        impl CueOutput for VecCueOutput {
+            fn play(&mut self, cue: SoundCue) {
+                self.0.lock().unwrap().push(cue);
             }
         }
 
@@ -992,8 +992,8 @@ mod tests {
 
             let history_dir = TempDir::new().unwrap();
             let history = HistoryStore::new(history_dir.path());
-            let beeper = VecBeeper::default();
-            let sounds = SoundController::with_beeper(true, beeper.clone());
+            let output = VecCueOutput::default();
+            let sounds = SoundController::with_outputs(true, vec![output.clone()]);
 
             let (inj_tx, inj_rx) = crossbeam_channel::unbounded();
             inj_tx.send(emitted[0].clone()).unwrap();
@@ -1033,7 +1033,7 @@ mod tests {
             assert_eq!(overlay_sm.state(), OverlayState::Hidden, "{label}");
             assert!(paste.0.is_empty(), "{label}: must not paste");
             assert!(history.get_entries(None).is_empty(), "{label}: must not write history");
-            assert!(beeper.0.lock().unwrap().is_empty(), "{label}: must not play done sound");
+            assert!(output.0.lock().unwrap().is_empty(), "{label}: must not play done sound");
         }
     }
 
@@ -1080,7 +1080,7 @@ mod tests {
         use crate::injection::{
             run_injection_loop_with_outcomes, Clipboard, Clock, InjectionError, PasteKeys,
         };
-        use crate::sounds::{Beeper, SoundController};
+        use crate::sounds::{CueOutput, SoundController, SoundCue};
 
         let gate = UtteranceGate::new();
         let epoch = gate.begin_utterance();
@@ -1149,17 +1149,17 @@ mod tests {
             }
         }
         #[derive(Clone, Default)]
-        struct VecBeeper(Arc<Mutex<Vec<(u32, u32)>>>);
-        impl Beeper for VecBeeper {
-            fn beep(&mut self, f: u32, d: u32) {
-                self.0.lock().unwrap().push((f, d));
+        struct VecCueOutput(Arc<Mutex<Vec<SoundCue>>>);
+        impl CueOutput for VecCueOutput {
+            fn play(&mut self, cue: SoundCue) {
+                self.0.lock().unwrap().push(cue);
             }
         }
 
         let history_dir = TempDir::new().unwrap();
         let history = HistoryStore::new(history_dir.path());
-        let beeper = VecBeeper::default();
-        let sounds = SoundController::with_beeper(true, beeper.clone());
+        let output = VecCueOutput::default();
+        let sounds = SoundController::with_outputs(true, vec![output.clone()]);
         let mut clipboard = SnapClipboard(Arc::clone(&snap));
         let mut paste = RecordingPaste(Vec::new(), Arc::clone(&snap));
         let mut clock = FakeClock(Duration::ZERO);
@@ -1181,7 +1181,7 @@ mod tests {
 
         assert_eq!(paste.0, vec!["Hola mundo"]);
         assert_eq!(history.get_entries(None).len(), 1);
-        assert_eq!(beeper.0.lock().unwrap().len(), 1);
+        assert_eq!(*output.0.lock().unwrap(), vec![SoundCue::Done]);
     }
 
     #[test]
