@@ -1,0 +1,3 @@
+# Keep GitHub language stats about the product code
+.agents/** linguist-vendored
+docs/** linguist-generated
