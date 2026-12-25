@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import pathlib
+import sys
 import threading
 import time
 import zipfile
@@ -12,6 +13,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+import requests
 
 from whisperkey import transcription
 from whisperkey.errors import ModelLoadError
@@ -243,6 +245,84 @@ class TestTranscriptionWorker:
 
         assert not injected
 
+    def test_dictation_is_saved_to_history_when_injection_fails(
+        self, isolated_home
+    ) -> None:
+        from whisperkey import history
+
+        state = AppState(audio_queue_maxsize=10)
+        state.set_model(FakeServer("texto que no se pudo pegar"))
+        sounds = MagicMock()
+
+        def failing_injection(_text: str) -> None:
+            raise RuntimeError("paste failed")
+
+        worker = threading.Thread(
+            target=transcription.transcription_worker,
+            args=(state, _config(), failing_injection, sounds),
+            daemon=True,
+        )
+        worker.start()
+        state.audio_queue.put(_voice(secs=0.2))
+        state.put_sentinel()
+        assert _wait(lambda: sounds.play_error.called)
+        self._stop_worker(state, worker)
+
+        texts = [entry["text"] for entry in history.get_entries()]
+        assert texts == ["texto que no se pudo pegar"]
+        sounds.play_done.assert_not_called()
+
+    def test_history_failure_does_not_block_the_paste(
+        self, isolated_home, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        secret = "texto privado que si se pega"
+
+        def broken_add_entry(_text: str) -> None:
+            raise OSError("history file is locked")
+
+        monkeypatch.setattr(transcription, "add_entry", broken_add_entry)
+        state = AppState(audio_queue_maxsize=10)
+        state.set_model(FakeServer(secret))
+        injected: list[str] = []
+        sounds = MagicMock()
+
+        with caplog.at_level("DEBUG"):
+            worker = threading.Thread(
+                target=transcription.transcription_worker,
+                args=(state, _config(), injected.append, sounds),
+                daemon=True,
+            )
+            worker.start()
+            state.audio_queue.put(_voice(secs=0.2))
+            state.put_sentinel()
+            assert _wait(lambda: injected)
+            self._stop_worker(state, worker)
+
+        assert injected == [secret]
+        sounds.play_done.assert_called_once()
+        assert "historial" in caplog.text
+        assert secret not in caplog.text
+
+    def test_success_log_does_not_contain_dictated_text(
+        self, isolated_home, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret = "mi contrasena es hunter2"
+        state = AppState(audio_queue_maxsize=10)
+        state.set_model(FakeServer(secret))
+        injected: list[str] = []
+
+        with caplog.at_level("DEBUG"):
+            worker = self._start_worker(state, _config(), injected)
+            state.audio_queue.put(_voice(secs=0.2))
+            state.put_sentinel()
+            assert _wait(lambda: injected)
+            self._stop_worker(state, worker)
+
+        assert injected == [secret]
+        assert secret not in caplog.text
+        assert f"({len(secret)} caracteres)" in caplog.text
+
 
 # ----------------------------------------------------------------------
 # load_model / unload_model
@@ -447,3 +527,297 @@ class TestWorkerMaxDuration:
         state.put_sentinel()
         t.join(timeout=2.0)
 
+
+class TestDownloadProgressAndCleanup:
+    """The windowed build has no console, so tqdm is disabled and its counter
+    never moves: the splash showed 0% for the whole of a 500 MB+ download. A
+    failed attempt also left its multi-hundred-MB .part file behind."""
+
+    URL = "https://example.invalid/ggml-small.bin"
+
+    @staticmethod
+    def _resp(payload: bytes, *, declared: int | None = None, fail_after: int | None = None):
+        class FakeResp:
+            headers = {"content-length": str(len(payload) if declared is None else declared)}
+
+            def raise_for_status(self) -> None:
+                pass
+
+            def iter_content(self, chunk_size: int = 8192):
+                sent = 0
+                for i in range(0, len(payload), chunk_size):
+                    if fail_after is not None and sent >= fail_after:
+                        raise ConnectionError("connection reset")
+                    yield payload[i : i + chunk_size]
+                    sent += chunk_size
+
+        return FakeResp()
+
+    @pytest.fixture
+    def no_console(self, monkeypatch: pytest.MonkeyPatch):
+        """Windowed build: sys.stdout / sys.stderr are None."""
+        monkeypatch.setattr(sys, "stdout", None)
+        monkeypatch.setattr(sys, "stderr", None)
+
+    @pytest.fixture
+    def progress(self):
+        seen: list[tuple[int, int, float]] = []
+
+        def cb(n: int, total: int, pct: float) -> None:
+            seen.append((n, total, pct))
+
+        transcription.CustomProgressBar.register(cb)
+        yield seen
+        transcription.CustomProgressBar.unregister(cb)
+
+    def test_progress_advances_without_a_console(
+        self, tmp_path, monkeypatch, no_console, progress
+    ) -> None:
+        monkeypatch.setattr(transcription, "_PROGRESS_MIN_INTERVAL_S", 0.0)
+        payload = b"x" * 100_000
+        monkeypatch.setattr("requests.get", lambda *a, **k: self._resp(payload))
+        dest = tmp_path / "ggml-small.bin"
+
+        transcription._download_once(self.URL, dest, "ggml-small.bin")
+
+        pcts = [pct for _, _, pct in progress]
+        assert dest.read_bytes() == payload
+        assert pcts == sorted(pcts)  # never goes backwards
+        assert pcts[-1] == 100.0
+        assert any(0 < pct < 100 for pct in pcts)  # real intermediate values
+        assert progress[-1][0] == len(payload)
+        assert progress[-1][1] == len(payload)
+
+    def test_progress_updates_are_rate_limited(
+        self, tmp_path, monkeypatch, no_console, progress
+    ) -> None:
+        payload = b"x" * 400_000  # ~49 chunks of 8 KiB, delivered instantly
+        monkeypatch.setattr("requests.get", lambda *a, **k: self._resp(payload))
+
+        transcription._download_once(self.URL, tmp_path / "m.bin", "m.bin")
+
+        assert len(progress) < 10
+        assert progress[-1][2] == 100.0
+
+    def test_failed_stream_leaves_no_part_file(self, tmp_path, monkeypatch, no_console) -> None:
+        payload = b"x" * 100_000
+        monkeypatch.setattr(
+            "requests.get", lambda *a, **k: self._resp(payload, fail_after=32_768)
+        )
+        dest = tmp_path / "ggml-small.bin"
+
+        with pytest.raises(ConnectionError):
+            transcription._download_once(self.URL, dest, "ggml-small.bin")
+
+        assert list(tmp_path.glob("*.part")) == []
+        assert not dest.exists()
+
+    def test_size_mismatch_leaves_no_part_file(self, tmp_path, monkeypatch, no_console) -> None:
+        payload = b"x" * 10_000
+        monkeypatch.setattr(
+            "requests.get", lambda *a, **k: self._resp(payload, declared=20_000)
+        )
+
+        with pytest.raises(IOError):
+            transcription._download_once(self.URL, tmp_path / "m.bin", "m.bin")
+
+        assert list(tmp_path.glob("*.part")) == []
+
+    def test_exhausted_retries_leave_no_part_file(self, tmp_path, monkeypatch, no_console) -> None:
+        payload = b"x" * 100_000
+        monkeypatch.setattr(
+            "requests.get", lambda *a, **k: self._resp(payload, fail_after=16_384)
+        )
+
+        with pytest.raises(RuntimeError):
+            transcription._download_file(self.URL, tmp_path / "m.bin", "m.bin")
+
+        assert list(tmp_path.glob("*.part")) == []
+
+
+class TestLoadFailureState:
+    """A failed load must be visible (tray, retry) and clear on success."""
+
+    @staticmethod
+    def _failing(monkeypatch, exc: Exception) -> None:
+        def failing_dl(*a, **k):
+            raise exc
+
+        monkeypatch.setattr(transcription, "_download_file", failing_dl)
+
+    def test_failure_sets_a_classified_error(self, isolated_home, fake_sounds, monkeypatch) -> None:
+        import requests
+
+        self._failing(monkeypatch, requests.ConnectionError("offline"))
+        state = AppState(audio_queue_maxsize=10)
+
+        with pytest.raises(ModelLoadError):
+            transcription.load_model(state, _config(), fake_sounds)
+
+        assert state.get_load_error().kind == "network"
+        assert state.get_loading() is False
+        assert state.get_model() is None
+
+    def test_overlay_gets_plain_text_not_the_raw_exception(
+        self, isolated_home, fake_sounds, monkeypatch
+    ) -> None:
+        self._failing(monkeypatch, RuntimeError("Traceback (most recent call last)"))
+        overlay = MagicMock()
+        state = AppState(audio_queue_maxsize=10)
+
+        with pytest.raises(ModelLoadError):
+            transcription.load_model(state, _config(), fake_sounds, overlay)
+
+        message = overlay.show_error.call_args.args[0]
+        assert "Traceback" not in message
+        assert message == state.get_load_error().overlay
+
+    def test_on_failure_receives_the_failure(self, isolated_home, fake_sounds, monkeypatch) -> None:
+        self._failing(monkeypatch, PermissionError("denied"))
+        seen: list = []
+        state = AppState(audio_queue_maxsize=10)
+
+        with pytest.raises(ModelLoadError):
+            transcription.load_model(
+                state, _config(), fake_sounds, on_failure=seen.append
+            )
+
+        assert [f.kind for f in seen] == ["disk"]
+
+    def test_a_broken_on_failure_does_not_mask_the_load_error(
+        self, isolated_home, fake_sounds, monkeypatch
+    ) -> None:
+        self._failing(monkeypatch, RuntimeError("x"))
+
+        def broken(_failure) -> None:
+            raise ValueError("ui exploded")
+
+        with pytest.raises(ModelLoadError):
+            transcription.load_model(
+                AppState(audio_queue_maxsize=10), _config(), fake_sounds, on_failure=broken
+            )
+
+    def test_successful_retry_clears_the_error(self, isolated_home, fake_sounds, monkeypatch) -> None:
+        self._failing(monkeypatch, RuntimeError("x"))
+        state = AppState(audio_queue_maxsize=10)
+        with pytest.raises(ModelLoadError):
+            transcription.load_model(state, _config(), fake_sounds)
+        assert state.get_load_error() is not None
+
+        (isolated_home / ".whisperkey" / "models" / "ggml-tiny.bin").write_text("m")
+        monkeypatch.setattr(transcription, "_start_server", lambda cfg, mp, ov=None: FakeServer())
+        transcription.load_model(state, _config(), fake_sounds)
+
+        assert state.get_load_error() is None
+        assert state.get_model() is not None
+
+    def test_error_is_cleared_when_a_retry_starts(self, isolated_home, fake_sounds, monkeypatch) -> None:
+        (isolated_home / ".whisperkey" / "models" / "ggml-tiny.bin").write_text("m")
+        state = AppState(audio_queue_maxsize=10)
+        state.set_load_error("stale")
+        seen: list = []
+
+        def spy(cfg, mp, ov=None):
+            seen.append(state.get_load_error())
+            return FakeServer()
+
+        monkeypatch.setattr(transcription, "_start_server", spy)
+        transcription.load_model(state, _config(), fake_sounds)
+
+        assert seen == [None]
+
+    def test_download_retries_keep_the_original_cause(self, tmp_path, monkeypatch) -> None:
+        import requests
+        from whisperkey.errors import classify_load_error
+
+        def offline(*a, **k):
+            raise requests.ConnectionError("offline")
+
+        monkeypatch.setattr("requests.get", offline)
+        with pytest.raises(RuntimeError) as info:
+            transcription._download_file("http://x/m.bin", tmp_path / "m.bin", "m.bin")
+
+        assert classify_load_error(info.value).kind == "network"
+
+    def test_truncated_download_is_still_an_ioerror(self) -> None:
+        from whisperkey.errors import IncompleteDownloadError
+
+        assert issubclass(IncompleteDownloadError, IOError)
+
+
+class TestDescribeTranscriptionError:
+    @pytest.mark.parametrize(
+        "exc,expected",
+        [
+            (transcription.EngineStoppedError("x"), "El motor de voz está detenido"),
+            (TimeoutError("x"), "tardó demasiado"),
+            (requests.Timeout("x"), "tardó demasiado"),
+            (requests.ConnectionError("x"), "no respondió"),
+            (RuntimeError("Traceback boom"), "No se pudo transcribir"),
+        ],
+    )
+    def test_messages(self, exc: Exception, expected: str) -> None:
+        assert expected in transcription.describe_transcription_error(exc)
+
+    def test_raw_detail_never_reaches_the_pill(self, isolated_home) -> None:
+        class BoomServer(FakeServer):
+            def transcribe(self, *a, **k):
+                raise RuntimeError("HTTP 500 C:\\secret\\trace")
+
+        state = AppState(audio_queue_maxsize=10)
+        state.set_model(BoomServer())
+        overlay = MagicMock()
+
+        transcription._transcribe_buffer(
+            [_voice(secs=0.2)], state, lambda t: None, MagicMock(),
+            16000, 100, 1, None, "", overlay,
+        )
+
+        message = overlay.show_error.call_args.args[0]
+        assert "secret" not in message and "500" not in message
+        assert "No se pudo transcribir" in message
+
+
+class TestSerialWorker:
+    """Unload then load, submitted back to back, must run in that order."""
+
+    def test_unload_then_load_run_in_order(self) -> None:
+        state = AppState(audio_queue_maxsize=10)
+        released = threading.Event()
+        events: list[str] = []
+
+        class SlowServer:
+            def stop(self) -> None:
+                released.wait(timeout=5)  # unload is still in flight
+                events.append("stopped")
+
+        state.set_model(SlowServer())
+
+        def fake_load() -> None:
+            # A load that runs early would see the old model and be dropped.
+            events.append(f"load(model={'set' if state.get_model() else 'none'})")
+
+        worker = transcription.SerialWorker("test-serial")
+        done = threading.Event()
+        worker.submit(transcription.unload_model, state)
+        worker.submit(fake_load)
+        worker.submit(done.set)
+
+        time.sleep(0.05)
+        assert events == []  # load did not jump the queue
+        released.set()
+        assert done.wait(timeout=5)
+
+        assert events == ["stopped", "load(model=none)"]
+
+    def test_a_failing_task_does_not_stop_the_queue(self) -> None:
+        worker = transcription.SerialWorker("test-serial-fail")
+        ran = threading.Event()
+
+        def boom() -> None:
+            raise RuntimeError("boom")
+
+        worker.submit(boom)
+        worker.submit(ran.set)
+
+        assert ran.wait(timeout=5)

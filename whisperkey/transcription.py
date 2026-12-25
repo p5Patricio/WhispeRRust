@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import queue
 import re
 import sys
 import tempfile
 import threading
+import time
 import wave
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -21,8 +23,13 @@ from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
 
-from whisperkey.engine import WhisperServer, resolve_server_exe
-from whisperkey.errors import ModelLoadError
+from whisperkey.engine import EngineStoppedError, WhisperServer, resolve_server_exe
+from whisperkey.errors import (
+    IncompleteDownloadError,
+    LoadFailure,
+    ModelLoadError,
+    classify_load_error,
+)
 from whisperkey.history import add_entry, trim
 from whisperkey.state import AppState
 
@@ -78,10 +85,24 @@ _NONSPEECH = re.compile(
 _BRACKET_TOKEN = re.compile(r"^[\[(][A-Z][A-Z0-9_ ]*[\])]$")
 
 
+# Callbacks drive a Tk widget; a notification per 8 KiB chunk of a 670 MB
+# download would flood its event queue, so they are rate limited.
+_PROGRESS_MIN_INTERVAL_S = 0.1
+
+
 class CustomProgressBar(tqdm):
-    """tqdm subclass that fans progress out to registered callbacks (settings UI)."""
+    """tqdm subclass that fans progress out to registered callbacks (splash, settings).
+
+    The windowed build has no console, so tqdm is created disabled and never
+    advances its own counter. Progress therefore comes from the bytes passed to
+    ``update`` here, not from tqdm's state.
+    """
 
     _callbacks: list[Callable[[int, int, float], None]] = []
+    # Description of the download in flight ("motor CPU", "ggml-small.bin"...).
+    # Callbacks only receive byte counts, so the splash reads this to tell an
+    # engine download from a model download.
+    current_desc: str = ""
 
     @classmethod
     def register(cls, cb: Callable[[int, int, float], None]) -> None:
@@ -96,22 +117,31 @@ class CustomProgressBar(tqdm):
             cls._callbacks.remove(cb)
 
     def __init__(self, *args, **kwargs) -> None:
+        self._done = 0
+        self._last_notify = 0.0
+        CustomProgressBar.current_desc = kwargs.get("desc") or ""
         super().__init__(*args, **kwargs)
-        self._notify()
+        self._notify(force=True)
 
     def update(self, n: int = 1) -> bool | None:
         ret = super().update(n)
+        self._done += n
         self._notify()
         return ret
 
     def close(self) -> None:
         super().close()
-        self._notify()
+        self._notify(force=True)
 
-    def _notify(self) -> None:
+    def _notify(self, force: bool = False) -> None:
         total = self.total if self.total else 0
-        n = self.n if self.n else 0
-        pct = (n / total * 100) if total > 0 else 0
+        n = self._done
+        now = time.monotonic()
+        finished = total > 0 and n >= total
+        if not (force or finished) and (now - self._last_notify) < _PROGRESS_MIN_INTERVAL_S:
+            return
+        self._last_notify = now
+        pct = min(100.0, n / total * 100) if total > 0 else 0
         for cb in list(self._callbacks):
             try:
                 cb(n, total, pct)
@@ -147,7 +177,9 @@ def _download_file(url: str, dest: pathlib.Path, desc: str) -> None:
                 desc, attempt, _DOWNLOAD_ATTEMPTS, exc,
             )
 
-    raise RuntimeError(f"No se pudo descargar {desc} tras {_DOWNLOAD_ATTEMPTS} intentos: {last_exc}")
+    raise RuntimeError(
+        f"No se pudo descargar {desc} tras {_DOWNLOAD_ATTEMPTS} intentos: {last_exc}"
+    ) from last_exc
 
 
 def _download_once(url: str, dest: pathlib.Path, desc: str) -> None:
@@ -160,24 +192,34 @@ def _download_once(url: str, dest: pathlib.Path, desc: str) -> None:
     tmp = dest.with_suffix(dest.suffix + ".part")
     disable_tqdm = not (sys.stdout and sys.stderr)
     written = 0
-    with open(tmp, "wb") as f:
-        if total is None:
-            f.write(resp.content)
-        else:
-            with CustomProgressBar(
-                total=total, unit="B", unit_scale=True, desc=desc, disable=disable_tqdm
-            ) as pbar:
-                for chunk in resp.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-                        written += len(chunk)
-                        pbar.update(len(chunk))
+    try:
+        with open(tmp, "wb") as f:
+            if total is None:
+                f.write(resp.content)
+            else:
+                with CustomProgressBar(
+                    total=total, unit="B", unit_scale=True, desc=desc, disable=disable_tqdm
+                ) as pbar:
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+                            written += len(chunk)
+                            pbar.update(len(chunk))
 
-    if total is not None and written != total:
-        tmp.unlink(missing_ok=True)
-        raise IOError(f"descarga incompleta: {written} de {total} bytes")
+        if total is not None and written != total:
+            raise IncompleteDownloadError(
+                f"descarga incompleta: {written} de {total} bytes"
+            )
 
-    tmp.replace(dest)
+        tmp.replace(dest)
+    except BaseException:
+        # A partial file can be hundreds of MB (the CUDA engine is ~670 MB) and
+        # nothing else would ever remove it.
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("No se pudo eliminar el archivo parcial %s: %s", tmp, exc)
+        raise
 
 
 def _safe_extract(zf: zipfile.ZipFile, dest_dir: pathlib.Path) -> None:
@@ -346,33 +388,92 @@ def _start_server(config: dict, model_path: pathlib.Path, overlay=None) -> Whisp
             last_exc = exc
             logger.warning("No se pudo iniciar el motor '%s': %s", dev, exc)
 
-    raise ModelLoadError(f"No se pudo iniciar ningún motor de transcripción: {last_exc}")
+    raise ModelLoadError(
+        f"No se pudo iniciar ningún motor de transcripción: {last_exc}"
+    ) from last_exc
 
 
 # ----------------------------------------------------------------------
 # Public API used by __main__ / tray
 # ----------------------------------------------------------------------
 
-def load_model(state: AppState, config: dict, sounds, overlay=None) -> None:
-    """Provision engine + model and start the resident whisper-server."""
+class SerialWorker:
+    """Runs submitted callables one at a time, in submission order.
+
+    Model load and unload used to run on independent daemon threads, so a quick
+    load after an unload could run first (and be dropped because the model was
+    still set) or be killed by the late unload. Funnelling both through one
+    worker makes the order the user asked for the order that happens. The
+    thread is a daemon so a long download never blocks interpreter exit.
+    """
+
+    def __init__(self, name: str = "whisperkey-serial") -> None:
+        self._name = name
+        self._queue: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._start_lock = threading.Lock()
+
+    def submit(self, fn: Callable[..., None], *args, **kwargs) -> None:
+        self._queue.put((fn, args, kwargs))
+        with self._start_lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, daemon=True, name=self._name
+                )
+                self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            fn, args, kwargs = self._queue.get()
+            try:
+                fn(*args, **kwargs)
+            except Exception:
+                logger.exception("Error en tarea serializada %s", getattr(fn, "__name__", fn))
+
+
+def load_model(
+    state: AppState,
+    config: dict,
+    sounds,
+    overlay=None,
+    on_failure: Callable[[LoadFailure], None] | None = None,
+) -> None:
+    """Provision engine + model and start the resident whisper-server.
+
+    On failure the classified `LoadFailure` is stored in *state* (the tray shows
+    it until a later load succeeds) and handed to *on_failure*, which the caller
+    uses to show a persistent message with a retry action. The raw exception
+    stays in the log.
+    """
     if state.get_model() is not None or state.get_loading():
         return
 
     state.set_loading(True)
+    state.set_load_error(None)
     try:
         model_name = _resolve_model_name(config)
         model_path = _ensure_model(model_name, overlay)
         server = _start_server(config, model_path, overlay)
         state.set_model(server)
+        state.set_load_error(None)
         sounds.play_ready()
         logger.info("Modelo %s residente y listo para transcripción.", model_name)
         if overlay is not None:
             overlay.hide()
     except Exception as exc:
         logger.exception("Error al cargar el motor de transcripción")
+        failure = classify_load_error(exc)
+        # Set before `loading` is cleared so the tray goes loading -> error and
+        # never flashes the plain "no model" state in between.
+        state.set_load_error(failure)
         sounds.play_error()
         if overlay is not None:
-            overlay.show_error(f"Error al cargar modelo: {exc}")
+            overlay.show_error(failure.overlay)
+        if on_failure is not None:
+            try:
+                on_failure(failure)
+            except Exception:
+                logger.exception("Falló el aviso de error de carga")
         raise ModelLoadError(f"Error al cargar el motor de transcripción: {exc}") from exc
     finally:
         state.set_loading(False)
@@ -546,6 +647,17 @@ class _DictationParts:
         return " ".join(p for p in parts if p).strip()
 
 
+def describe_transcription_error(exc: BaseException) -> str:
+    """Plain-language text for a failed transcription; the detail stays in the log."""
+    if isinstance(exc, EngineStoppedError):
+        return "El motor de voz está detenido. Vuelve a cargar el modelo"
+    if isinstance(exc, (requests.Timeout, TimeoutError)):
+        return "La transcripción tardó demasiado. Inténtalo de nuevo"
+    if isinstance(exc, requests.ConnectionError):
+        return "El motor de voz no respondió. Inténtalo de nuevo"
+    return "No se pudo transcribir el audio. Inténtalo de nuevo"
+
+
 def _transcribe_buffer(
     buffer: list,
     state: AppState,
@@ -589,12 +701,24 @@ def _transcribe_buffer(
             logger.warning("Transcripción vacía tras limpieza (no se reconoció voz).")
             _clear_overlay()
             return
-        logger.info("Transcripción exitosa: %s", full)
+        # Only the length is logged: the log file is plain text on disk and a
+        # dictation can contain passwords, names or anything else private.
+        logger.info("Transcripción exitosa (%d caracteres)", len(full))
         _clear_overlay()
+        # The history is written before injecting so a failed paste does not
+        # lose the dictation: it can still be recovered from the history. A
+        # history failure (locked or corrupt file, full disk) must not stop the
+        # paste, which is what the user actually asked for.
+        try:
+            add_entry(full)
+            trim()
+        except Exception:
+            logger.exception(
+                "No se pudo guardar el dictado en el historial (%d caracteres)",
+                len(full),
+            )
         injection_fn(full)
         sounds.play_done()
-        add_entry(full)
-        trim()
 
     if not buffer:
         logger.warning("No hay audio acumulado para transcribir.")
@@ -607,7 +731,7 @@ def _transcribe_buffer(
     server = state.get_model()
     if server is None:
         logger.error("No se puede transcribir: el motor no está cargado.")
-        _fail_overlay("El motor de transcripción no está cargado.")
+        _fail_overlay("El modelo de voz no está cargado")
         return
 
     temp_path = _prepare_wav(buffer, sample_rate, min_frames, channels)
@@ -626,7 +750,7 @@ def _transcribe_buffer(
     except Exception as exc:
         logger.exception("Error en transcripción")
         sounds.play_error()
-        _fail_overlay(f"Error de transcripción: {exc}")
+        _fail_overlay(describe_transcription_error(exc))
     finally:
         try:
             os.unlink(temp_path)

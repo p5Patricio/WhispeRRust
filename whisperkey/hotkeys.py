@@ -24,6 +24,8 @@ if os.environ.get("XDG_SESSION_TYPE") == "wayland":
 
 # Cadencia del sondeo que cierra el buffer en cuanto llega la cola del audio.
 _TAIL_POLL_INTERVAL_S = 0.005
+# How long the "no model" notice stays on screen.
+_NO_MODEL_HIDE_MS = 3000
 
 
 def _finish_recording(state: AppState, overlay=None) -> None:
@@ -54,6 +56,18 @@ def _close_when_tail_captured(state: AppState, max_wait: float) -> None:
         time.sleep(_TAIL_POLL_INTERVAL_S)
     state.stop_recording()
     state.put_sentinel()
+
+
+def no_model_message(state: AppState) -> str:
+    """What to tell the user when they press a dictation key with no model loaded.
+
+    A bare beep gave no hint about why nothing happened, nor what to do next.
+    """
+    if state.get_loading():
+        return "El modelo de voz aún no está listo"
+    if state.get_load_error() is not None:
+        return "No se pudo cargar el modelo de voz. Usa Reintentar en la bandeja"
+    return "No hay un modelo de voz cargado. Cárgalo desde la bandeja"
 
 
 def _cancel_recording(state: AppState, overlay=None, sounds=None) -> None:
@@ -121,6 +135,19 @@ def start_listener(
 
     logger.debug("PTT key: %s | Toggle key: %s | Load model key: %s", ptt_key, toggle_key, load_model_key)
 
+    # Keys whose current physical press was already acted on. Holding a key
+    # makes the OS repeat its keydown; without this latch every repeat would
+    # replay the error beep (one thread each) or re-trigger load/unload.
+    latched: set = set()
+
+    def _run_off_hook(target: Callable[[], None], name: str) -> None:
+        """Run *target* on a daemon thread so the hook callback returns at once.
+
+        Windows silently removes a low-level keyboard hook whose callback
+        stalls past LowLevelHooksTimeout, which kills every global hotkey.
+        """
+        threading.Thread(target=target, daemon=True, name=name).start()
+
     def on_press(key):
         global _toggle_lock
 
@@ -137,7 +164,13 @@ def start_listener(
 
         if state.get_model() is None:
             if key == toggle_key or key == ptt_key:
-                sounds.play_error()
+                if key not in latched:
+                    latched.add(key)
+                    sounds.play_error()
+                    if overlay is not None:
+                        overlay.show_error(
+                            no_model_message(state), auto_hide_ms=_NO_MODEL_HIDE_MS
+                        )
                 return
             # Allow load_model_key to work even when model is not loaded.
 
@@ -164,6 +197,9 @@ def start_listener(
 
         # — Load/unload model key —
         if load_model_key is not None and key == load_model_key:
+            if key in latched:
+                return
+            latched.add(key)
             if state.get_model() is None:
                 logger.info("Cargando modelo por hotkey...")
                 state.set_load_requested(True)
@@ -173,10 +209,14 @@ def start_listener(
                 logger.info("Descargando modelo por hotkey...")
                 state.set_unload_requested(True)
                 if on_unload is not None:
-                    on_unload()
+                    # stop() waits for the server process; never do that here.
+                    _run_off_hook(on_unload, "whisperkey-unload")
 
     def on_release(key):
         global _toggle_lock
+
+        # Re-arm before the shutdown check so a latch never outlives its press.
+        latched.discard(key)
 
         if state.shutdown_event.is_set():
             return

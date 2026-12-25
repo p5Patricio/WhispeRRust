@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import datetime
 import logging
 import os
 import pathlib
+import tempfile
 import tomllib
 
 log = logging.getLogger(__name__)
@@ -24,6 +26,7 @@ DEFAULTS = {
         "dtype": "float32",
         "queue_maxsize": 100,
         "notification_sounds": True,
+        "device": "",
     },
     "hotkeys": {
         "ptt": "f9",
@@ -78,6 +81,8 @@ dtype = "float32"
 queue_maxsize = 100
 # Sonidos de notificación para inicio/parada/errores/listo
 notification_sounds = true
+# Micrófono a usar; vacío = dispositivo predeterminado del sistema
+device = ""
 
 [hotkeys]
 # Tecla para Push-to-Talk (mantener presionada mientras hablás)
@@ -196,10 +201,6 @@ def _validate(config: dict) -> None:
     if not isinstance(language, str):
         raise ValueError("transcription.language debe ser un string ('' = automático)")
 
-    cancel = config["hotkeys"].get("cancel", "")
-    if not isinstance(cancel, str):
-        raise ValueError("hotkeys.cancel debe ser un string ('' = desactivado)")
-
     valid_positions = ("bottom-right", "bottom-left", "top-right", "top-left")
     if config["overlay"]["position"] not in valid_positions:
         raise ValueError(f"overlay.position debe ser uno de {valid_positions}")
@@ -210,29 +211,120 @@ def _validate(config: dict) -> None:
             f"overlay.opacity debe estar entre 0.1 y 1.0, se recibió: {opacity}"
         )
 
-    if not isinstance(config["hotkeys"]["ptt"], str) or not config["hotkeys"]["ptt"].strip():
-        raise ValueError("hotkeys.ptt debe ser un string no vacío")
+    _validate_hotkeys(config["hotkeys"])
 
-    toggle = config["hotkeys"]["toggle"]
-    if isinstance(toggle, list):
-        if not toggle:
-            raise ValueError("hotkeys.toggle no puede ser una lista vacía")
-        for k in toggle:
-            if not isinstance(k, str):
-                raise ValueError(f"hotkeys.toggle debe contener strings, se recibió: {type(k)}")
-        # Warn on dangerous combos
-        if set(k.lower() for k in toggle) == {"win", "l"}:
-            log.warning("hotkeys.toggle = ['win', 'l'] conflicta con el bloqueo de pantalla de Windows")
-    elif isinstance(toggle, str):
-        if not toggle.strip():
-            raise ValueError("hotkeys.toggle debe ser un string no vacío")
-    else:
-        raise ValueError("hotkeys.toggle debe ser un string o una lista de strings")
+
+def _validate_hotkeys(hotkeys: dict) -> None:
+    """Reject hotkeys that the listener could not resolve at startup.
+
+    Only a single key per hotkey is supported: the listener matches one key
+    event, so a list such as ["ctrl", "alt", "d"] would silently trigger on
+    its first element alone.
+    """
+    # Imported lazily: pulls in pynput, which config must not require to load.
+    from whisperkey.hotkeys import resolve_key
+
+    def _check(name: str, value, allow_empty: bool, allow_list: bool = False) -> None:
+        if allow_list and isinstance(value, list):
+            if not value:
+                raise ValueError(f"hotkeys.{name} no puede ser una lista vacía")
+            if len(value) > 1:
+                raise ValueError(
+                    f"hotkeys.{name} sólo admite una tecla; las combinaciones "
+                    f"no están soportadas, se recibió: {value}"
+                )
+            value = value[0]
+        if not isinstance(value, str):
+            raise ValueError(f"hotkeys.{name} debe ser un string")
+        if not value.strip():
+            if allow_empty:
+                return
+            raise ValueError(f"hotkeys.{name} debe ser un string no vacío")
+        try:
+            resolve_key(value)
+        except ValueError as exc:
+            raise ValueError(f"hotkeys.{name} no es válida: {exc}") from exc
+
+    _check("ptt", hotkeys["ptt"], allow_empty=False)
+    _check("toggle", hotkeys["toggle"], allow_empty=False, allow_list=True)
+    _check("load_model_key", hotkeys.get("load_model_key", ""), allow_empty=True)
+    _check("cancel", hotkeys.get("cancel", ""), allow_empty=True)
+
+
+def _normalize_hotkeys(hotkeys: dict) -> None:
+    """Replace unsupported key combinations with the hotkey's default, in place.
+
+    Older configs may hold a list such as ["ctrl", "alt", "d"]. The listener
+    only ever matched its first element, so refusing to start would punish
+    users who upgrade; falling back to the default key keeps the app usable.
+    The file is not rewritten: write_config rebuilds the whole file from the
+    template, so persisting one value here would reset every other setting.
+    Settings saved from the UI replace the old value anyway.
+    """
+    value = hotkeys.get("toggle")
+    if isinstance(value, list) and len(value) > 1:
+        default = DEFAULTS["hotkeys"]["toggle"]
+        log.warning(
+            "hotkeys.toggle = %s es una combinación de teclas y no está "
+            "soportada; se usa la tecla por defecto '%s'.",
+            value,
+            default,
+        )
+        hotkeys["toggle"] = default
+
+
+def _atomic_write_text(path: pathlib.Path, text: str) -> None:
+    """Write *text* to *path* so readers never see a partial file.
+
+    The content goes to a temp file in the same directory (same filesystem, so
+    os.replace is atomic) and only replaces the target once fully on disk. A
+    crash mid-write used to leave a truncated config.toml that stopped the app
+    from starting.
+    """
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=path.name + ".", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _write_default_config(path: pathlib.Path) -> None:
     """Write a commented default config.toml."""
-    path.write_text(DEFAULT_TOML_CONTENT, encoding="utf-8")
+    _atomic_write_text(path, DEFAULT_TOML_CONTENT)
+
+
+_TOML_ESCAPES = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\b": "\\b",
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+}
+
+
+def _toml_string(value: str) -> str:
+    """Format *value* as a TOML basic string, escaping what the spec requires."""
+    out = []
+    for ch in value:
+        if ch in _TOML_ESCAPES:
+            out.append(_TOML_ESCAPES[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
 
 
 def detect_optimal_model(config: dict) -> str:
@@ -244,6 +336,10 @@ def detect_optimal_model(config: dict) -> str:
         6-10 GB -> small
         10-16 GB-> medium
         > 16 GB -> large-v3
+
+    Without an NVIDIA GPU (CPU/MPS) the cap is "small" regardless of RAM:
+    medium and large-v3 are 1.5-3 GB downloads and take tens of seconds per
+    dictation on a CPU, which is worse than a smaller model.
     """
     from whisperkey.platform import get_platform
     import subprocess
@@ -285,7 +381,7 @@ def detect_optimal_model(config: dict) -> str:
         return "tiny"
     elif total_gb < 6:
         return "base"
-    elif total_gb < 10:
+    elif total_gb < 10 or device != "cuda":
         return "small"
     elif total_gb < 16:
         return "medium"
@@ -403,7 +499,7 @@ def write_config(path: str | None, config_dict: dict) -> None:
             value = config_dict[current_section][key]
             indent = line[: len(line) - len(line.lstrip())]
             if isinstance(value, str):
-                formatted = f'"{value}"'
+                formatted = _toml_string(value)
             elif isinstance(value, bool):
                 formatted = str(value).lower()
             else:
@@ -412,7 +508,60 @@ def write_config(path: str | None, config_dict: dict) -> None:
         else:
             out_lines.append(line)
 
-    p.write_text("".join(out_lines), encoding="utf-8")
+    _atomic_write_text(p, "".join(out_lines))
+
+
+def _backup_timestamp() -> str:
+    """Timestamp used in backup names; a function so tests can pin it."""
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def _unique_backup_path(path: pathlib.Path) -> pathlib.Path:
+    """Backup path next to *path* that never overwrites an earlier backup."""
+    base = path.with_name(f"{path.name}.bak-{_backup_timestamp()}")
+    candidate = base
+    counter = 1
+    while candidate.exists():
+        candidate = base.with_name(f"{base.name}-{counter}")
+        counter += 1
+    return candidate
+
+
+def _recover_from_corrupt_config(path: pathlib.Path, exc: Exception) -> dict:
+    """Return defaults for a corrupt *path*, keeping the user's bytes safe.
+
+    The bad file is moved to a unique ``config.toml.bak-<timestamp>`` before
+    fresh defaults are written. If it cannot be moved, nothing is overwritten
+    and the app runs on in-memory defaults; likewise if the new file cannot be
+    written.
+    """
+    try:
+        backup = _unique_backup_path(path)
+        os.replace(path, backup)
+    except OSError as backup_exc:
+        log.warning(
+            "config.toml está dañado (%s) y no se pudo respaldar (%s). Se deja "
+            "el archivo intacto y se usan los valores por defecto en esta sesión.",
+            exc,
+            backup_exc,
+        )
+        return copy.deepcopy(DEFAULTS)
+
+    log.warning(
+        "config.toml está dañado (%s). Se guardó una copia en %s y se "
+        "restauran los valores por defecto.",
+        exc,
+        backup,
+    )
+    try:
+        _write_default_config(path)
+    except OSError as write_exc:
+        log.warning(
+            "No se pudo escribir el config por defecto (%s). Se usan los "
+            "valores por defecto en esta sesión.",
+            write_exc,
+        )
+    return copy.deepcopy(DEFAULTS)
 
 
 def load_config(path: str | None = None) -> dict:
@@ -430,10 +579,18 @@ def load_config(path: str | None = None) -> dict:
         _write_default_config(p)
         return copy.deepcopy(DEFAULTS)
 
-    with open(p, "rb") as f:
-        user_config = tomllib.load(f)
+    try:
+        with open(p, "rb") as f:
+            user_config = tomllib.load(f)
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        # A corrupt file used to end the app with a silent exit on every
+        # launch. The user's file is only ever replaced after it was moved to
+        # a backup; if that is impossible, it is left untouched and this run
+        # uses in-memory defaults.
+        return _recover_from_corrupt_config(p, exc)
 
     config = _deep_merge(DEFAULTS, user_config)
+    _normalize_hotkeys(config["hotkeys"])
     _validate(config)
     return config
 

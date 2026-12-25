@@ -76,7 +76,9 @@ def test_settings_window_builds() -> None:
     try:
         gui = SettingsGUI(master=root, config=config_module._deep_merge(config_module.DEFAULTS, {}))
         assert gui._window.winfo_exists()
-        for pestana in ("Modelo", "Audio", "Hotkeys", "Overlay", "Historial", "Sistema"):
+        for pestana in (
+            "Modelo", "Audio", "Atajos de teclado", "Indicador", "Historial", "Sistema",
+        ):
             assert gui._tabview.tab(pestana) is not None
     finally:
         root.destroy()

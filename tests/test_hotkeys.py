@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -37,6 +39,16 @@ class TestResolveKey:
     def test_resolve_multi_char_unknown_raises(self) -> None:
         with pytest.raises(ValueError):
             hotkeys.resolve_key("ab")
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> bool:
+    """Poll *predicate* until it holds or *timeout* elapses."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return predicate()
 
 
 @pytest.fixture
@@ -238,11 +250,15 @@ class TestStartListener:
         )
         on_press = captured_callbacks["on_press"]
 
+        on_release = captured_callbacks["on_release"]
+
         # When model is loaded, pressing load_model_key triggers unload
         on_press(kb.Key.f11)
         assert state.get_unload_requested() is True
-        on_unload_mock.assert_called_once()
+        # The unload runs off the hook thread, so wait for it.
+        assert _wait_until(lambda: on_unload_mock.call_count == 1)
         on_load_mock.assert_not_called()
+        on_release(kb.Key.f11)
 
         # When model is None, pressing load_model_key triggers load
         state.clear_model()
@@ -250,6 +266,83 @@ class TestStartListener:
         assert state.get_load_requested() is True
         on_load_mock.assert_called_once()
 
+
+class TestHookStaysResponsive:
+    """Windows drops a low-level keyboard hook whose callback stalls, which
+    silently kills every global hotkey for the rest of the session."""
+
+    def test_unload_does_not_run_on_the_hook_thread(self, listener_deps: tuple) -> None:
+        state, sounds, overlay, config, captured_callbacks, _ = listener_deps
+        ran_on: list[threading.Thread] = []
+        done = threading.Event()
+
+        def on_unload() -> None:
+            ran_on.append(threading.current_thread())
+            done.set()
+
+        hotkeys.start_listener(state, config, overlay, sounds, on_unload=on_unload)
+        captured_callbacks["on_press"](kb.Key.f11)
+
+        assert done.wait(2)
+        assert ran_on[0] is not threading.current_thread()
+        assert ran_on[0].daemon is True
+
+    def test_callback_returns_even_if_unload_blocks(self, listener_deps: tuple) -> None:
+        state, sounds, overlay, config, captured_callbacks, _ = listener_deps
+        release = threading.Event()
+        started = threading.Event()
+
+        def on_unload() -> None:
+            started.set()
+            release.wait(5)
+
+        hotkeys.start_listener(state, config, overlay, sounds, on_unload=on_unload)
+        begin = time.monotonic()
+        try:
+            captured_callbacks["on_press"](kb.Key.f11)
+            elapsed = time.monotonic() - begin
+            assert started.wait(2)
+        finally:
+            release.set()
+        assert elapsed < 1.0
+
+    def test_held_load_key_triggers_unload_once(self, listener_deps: tuple) -> None:
+        state, sounds, overlay, config, captured_callbacks, _ = listener_deps
+        on_unload = MagicMock()
+        hotkeys.start_listener(state, config, overlay, sounds, on_unload=on_unload)
+        on_press = captured_callbacks["on_press"]
+
+        for _ in range(5):  # OS key auto-repeat
+            on_press(kb.Key.f11)
+
+        assert _wait_until(lambda: on_unload.call_count >= 1)
+        time.sleep(0.05)
+        assert on_unload.call_count == 1
+
+    def test_repeated_keydown_without_model_beeps_once(self, listener_deps: tuple) -> None:
+        state, sounds, overlay, config, captured_callbacks, _ = listener_deps
+        state.clear_model()
+        hotkeys.start_listener(state, config, overlay, sounds)
+        on_press = captured_callbacks["on_press"]
+
+        for _ in range(10):  # holding PTT: the OS repeats keydown
+            on_press(kb.Key.f9)
+
+        sounds.play_error.assert_called_once()
+
+    def test_error_beep_rearms_after_release(self, listener_deps: tuple) -> None:
+        state, sounds, overlay, config, captured_callbacks, _ = listener_deps
+        state.clear_model()
+        hotkeys.start_listener(state, config, overlay, sounds)
+        on_press = captured_callbacks["on_press"]
+        on_release = captured_callbacks["on_release"]
+
+        on_press(kb.Key.f9)
+        on_press(kb.Key.f9)
+        on_release(kb.Key.f9)
+        on_press(kb.Key.f9)
+
+        assert sounds.play_error.call_count == 2
 
 
 class TestCancelRecording:
@@ -332,3 +425,54 @@ class TestTailWindowClosesEarly:
 def hotkeys_state_tail_blocks() -> int:
     from whisperkey.state import PTT_TAIL_BLOCKS
     return PTT_TAIL_BLOCKS
+
+
+class TestNoModelFeedback:
+    """Pressing a dictation key with no model must say why, not only beep."""
+
+    def test_press_shows_one_overlay_message(self, listener_deps: tuple) -> None:
+        state, sounds, overlay, config, captured_callbacks, _ = listener_deps
+        state.clear_model()
+        hotkeys.start_listener(state, config, overlay, sounds)
+        on_press = captured_callbacks["on_press"]
+
+        for _ in range(10):  # key auto-repeat
+            on_press(kb.Key.f9)
+
+        overlay.show_error.assert_called_once()
+        assert state.get_ptt() is False
+        overlay.show_ptt.assert_not_called()
+
+    def test_message_rearms_after_release(self, listener_deps: tuple) -> None:
+        state, sounds, overlay, config, captured_callbacks, _ = listener_deps
+        state.clear_model()
+        hotkeys.start_listener(state, config, overlay, sounds)
+        on_press = captured_callbacks["on_press"]
+        on_release = captured_callbacks["on_release"]
+
+        on_press(kb.Key.f10)
+        on_release(kb.Key.f10)
+        on_press(kb.Key.f10)
+
+        assert overlay.show_error.call_count == 2
+
+    def test_works_without_an_overlay(self, listener_deps: tuple) -> None:
+        state, sounds, _, config, captured_callbacks, _ = listener_deps
+        state.clear_model()
+        hotkeys.start_listener(state, config, None, sounds)
+        captured_callbacks["on_press"](kb.Key.f9)
+        sounds.play_error.assert_called_once()
+
+    def test_message_while_loading(self) -> None:
+        state = AppState()
+        state.set_loading(True)
+        assert hotkeys.no_model_message(state) == "El modelo de voz aún no está listo"
+
+    def test_message_after_a_failed_load_points_to_retry(self) -> None:
+        state = AppState()
+        state.set_load_error(object())
+        message = hotkeys.no_model_message(state)
+        assert "No se pudo cargar" in message and "Reintentar" in message
+
+    def test_message_when_nothing_is_loaded(self) -> None:
+        assert "Cárgalo" in hotkeys.no_model_message(AppState())

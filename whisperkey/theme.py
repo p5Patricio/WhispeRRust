@@ -30,8 +30,10 @@ BG_SURFACE = "#0B1020"    # paneles y tarjetas (igual que el overlay)
 BG_ELEVATED = "#131A2E"   # campos de entrada, filas
 BG_HOVER = "#1B2440"
 
-BORDER = "#1E293B"
-BORDER_STRONG = "#334155"
+# Los bordes y el contenido faint cumplen WCAG 1.4.11 / 1.4.3 (>= 3:1 y >= 4.5:1
+# sobre el fondo base); tests/test_theme.py calcula las razones de contraste.
+BORDER = "#52627A"
+BORDER_STRONG = "#64748B"
 
 ACCENT = "#2563EB"        # azul primario: sólo para lo accionable
 ACCENT_HOVER = "#1D4ED8"
@@ -40,7 +42,7 @@ ACCENT_FAINT = "#1E3A8A"
 
 TEXT = "#E6EDFB"
 TEXT_MUTED = "#94A3B8"
-TEXT_FAINT = "#64748B"
+TEXT_FAINT = "#8091AA"
 
 SUCCESS = "#34D399"
 DANGER = "#F87171"
@@ -135,7 +137,8 @@ def build_theme() -> dict:
             "corner_radius": 1000,
             "border_width": 0,
             "button_length": 0,
-            "fg_color": _pair(BG_HOVER),
+            # Pista apagada: >= 3:1 contra el fondo para que se vea que es un control.
+            "fg_color": _pair(BORDER_STRONG),
             "progress_color": _pair(ACCENT),
             "button_color": _pair(TEXT_MUTED),
             "button_hover_color": _pair(TEXT),

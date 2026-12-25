@@ -69,7 +69,10 @@ def inject_text(text: str, restore_delay_s: float | None = None) -> None:
     should_restore = False
     try:
         previous = pyperclip.paste()
-        if previous is not None and isinstance(previous, str):
+        # An empty string is what pyperclip returns when the clipboard holds an
+        # image or files; "restoring" it would wipe that content, so only
+        # non-empty text is put back.
+        if isinstance(previous, str) and previous:
             size = len(previous.encode("utf-8"))
             should_restore = size <= _CLIPBOARD_SIZE_LIMIT
     except Exception:

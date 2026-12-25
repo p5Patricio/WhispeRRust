@@ -7,6 +7,8 @@ import os
 import tkinter as tk
 from PIL import Image
 
+from whisperkey.downloads import download_status_text
+
 try:
     import customtkinter as ctk
 except ImportError:  # pragma: no cover
@@ -78,16 +80,21 @@ class SplashScreen:
 
     def _on_download_progress(self, n: int, total: int, pct: float) -> None:
         if self._window is not None and self._window.winfo_exists():
-            self._window.after(0, lambda: self._update_progress_ui(n, total, pct))
+            # Read on the download thread: by the time the UI callback runs, the
+            # next download (model after engine) may already have replaced it.
+            from whisperkey.transcription import CustomProgressBar
 
-    def _update_progress_ui(self, n: int, total: int, pct: float) -> None:
+            desc = CustomProgressBar.current_desc
+            self._window.after(0, lambda: self._update_progress_ui(n, total, pct, desc))
+
+    def _update_progress_ui(self, n: int, total: int, pct: float, desc: str = "") -> None:
         if self._progress is not None:
             if self._progress.cget("mode") == "indeterminate":
                 self._progress.stop()
                 self._progress.configure(mode="determinate")
             self._progress.set(pct / 100.0)
         if self._label is not None:
-            self._label.configure(text=f"Descargando modelo... {pct:.1f}%")
+            self._label.configure(text=download_status_text(desc, n, total))
 
     def _center_window(self) -> None:
         """Centra la ventana en la pantalla."""

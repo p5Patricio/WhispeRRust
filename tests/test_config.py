@@ -283,6 +283,29 @@ class TestValidation:
         with pytest.raises(ValueError, match="language"):
             config_module._validate(self._config(transcription={"language": 42}))
 
+    def test_rejects_unknown_hotkey_name(self) -> None:
+        with pytest.raises(ValueError, match="hotkeys.ptt"):
+            config_module._validate(self._config(hotkeys={"ptt": "not_a_key"}))
+
+    def test_rejects_unknown_toggle_and_optional_hotkeys(self) -> None:
+        for name in ("toggle", "load_model_key", "cancel"):
+            with pytest.raises(ValueError, match=f"hotkeys.{name}"):
+                config_module._validate(self._config(hotkeys={name: "nope_key"}))
+
+    def test_rejects_multi_key_toggle_list(self) -> None:
+        with pytest.raises(ValueError, match="hotkeys.toggle"):
+            config_module._validate(
+                self._config(hotkeys={"toggle": ["ctrl", "alt", "d"]})
+            )
+
+    def test_accepts_single_element_toggle_list(self) -> None:
+        config_module._validate(self._config(hotkeys={"toggle": ["f10"]}))
+
+    def test_accepts_empty_optional_hotkeys(self) -> None:
+        config_module._validate(
+            self._config(hotkeys={"load_model_key": "", "cancel": ""})
+        )
+
 
 class TestDefaultTemplate:
     """write_config only persists keys present in DEFAULT_TOML_CONTENT."""
@@ -304,3 +327,200 @@ class TestDefaultTemplate:
     def test_default_model_is_auto(self) -> None:
         parsed = tomllib.loads(config_module.DEFAULT_TOML_CONTENT)
         assert parsed["model"]["name"] == "auto"
+
+
+class TestWriteConfigPersistence:
+    """write_config must produce a file that load_config reads back unchanged."""
+
+    def test_prompt_with_quotes_backslash_and_newline_round_trips(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "config.toml"
+        prompt = 'Dijo "hola" en C:\\temp\\nuevo\nsegunda línea\ttab'
+        config_module.write_config(str(path), {"transcription": {"prompt": prompt}})
+
+        assert config_module.load_config(str(path))["transcription"]["prompt"] == prompt
+
+    def test_audio_device_round_trips(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "config.toml"
+        config_module.write_config(
+            str(path), {"audio": {"device": "Micrófono (USB Audio)"}}
+        )
+
+        assert (
+            config_module.load_config(str(path))["audio"]["device"]
+            == "Micrófono (USB Audio)"
+        )
+
+    def test_missing_audio_device_defaults_to_empty(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # Configs written by older versions have no [audio] device key.
+        path = tmp_path / "config.toml"
+        path.write_text("[audio]\nsample_rate = 16000\n", encoding="utf-8")
+
+        assert config_module.load_config(str(path))["audio"]["device"] == ""
+
+    def test_device_is_persisted_into_a_config_from_an_older_version(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        # A pre-1.5 file has no `device` line under [audio]; write_config
+        # rebuilds from the template, so the new key must still be saved.
+        path = tmp_path / "config.toml"
+        path.write_text(
+            "[audio]\nsample_rate = 16000\nchannels = 1\n", encoding="utf-8"
+        )
+
+        config_module.write_config(str(path), {"audio": {"device": "Mic X"}})
+
+        assert config_module.load_config(str(path))["audio"]["device"] == "Mic X"
+
+    def test_write_leaves_no_temp_file_behind(self, tmp_path: pathlib.Path) -> None:
+        config_dir = tmp_path / "cfg"
+        config_dir.mkdir()
+        path = config_dir / "config.toml"
+        config_module.write_config(str(path), {"model": {"name": "small"}})
+        config_module.write_config(str(path), {"model": {"name": "base"}})
+
+        assert [p.name for p in config_dir.iterdir()] == ["config.toml"]
+
+    def test_failed_write_keeps_previous_file_and_cleans_up(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_dir = tmp_path / "cfg"
+        config_dir.mkdir()
+        path = config_dir / "config.toml"
+        config_module.write_config(str(path), {"model": {"name": "small"}})
+        before = path.read_text(encoding="utf-8")
+
+        def boom(*_args, **_kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(config_module.os, "replace", boom)
+        with pytest.raises(OSError):
+            config_module.write_config(str(path), {"model": {"name": "base"}})
+
+        assert path.read_text(encoding="utf-8") == before
+        assert [p.name for p in config_dir.iterdir()] == ["config.toml"]
+
+
+class TestHotkeyComboFallback:
+    def test_multi_key_toggle_loads_with_default_and_warns(
+        self, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text('[hotkeys]\ntoggle = ["ctrl", "alt", "d"]\n', encoding="utf-8")
+
+        with caplog.at_level("WARNING"):
+            cfg = config_module.load_config(str(path))
+
+        assert cfg["hotkeys"]["toggle"] == config_module.DEFAULTS["hotkeys"]["toggle"]
+        assert "ctrl" in caplog.text and "alt" in caplog.text
+        assert cfg["hotkeys"]["ptt"] == "f9"
+
+    def test_single_element_toggle_list_is_kept(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text('[hotkeys]\ntoggle = ["f11"]\n', encoding="utf-8")
+
+        assert config_module.load_config(str(path))["hotkeys"]["toggle"] == ["f11"]
+
+    def test_unknown_key_name_still_raises(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text('[hotkeys]\ntoggle = "not_a_key"\n', encoding="utf-8")
+
+        with pytest.raises(ValueError, match="hotkeys.toggle"):
+            config_module.load_config(str(path))
+
+
+class TestCorruptConfig:
+    def test_corrupt_file_is_backed_up_and_defaults_returned(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text('[transcription]\nprompt = "unterminated\n', encoding="utf-8")
+
+        cfg = config_module.load_config(str(path))
+
+        assert cfg == config_module.DEFAULTS
+        backups = list(tmp_path.glob("config.toml.bak-*"))
+        assert len(backups) == 1
+        assert backups[0].read_text(encoding="utf-8").startswith("[transcription]")
+        # A fresh, valid file replaces the broken one, so the next launch works.
+        assert config_module.load_config(str(path))["model"]["name"] == "auto"
+
+    def test_backup_failure_leaves_original_untouched_and_returns_defaults(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_dir = tmp_path / "cfg"
+        config_dir.mkdir()
+        path = config_dir / "config.toml"
+        original = b'[transcription]\nprompt = "unterminated\n'
+        path.write_bytes(original)
+
+        def boom(*_args, **_kwargs):
+            raise OSError("backup target is locked")
+
+        monkeypatch.setattr(config_module.os, "replace", boom)
+
+        cfg = config_module.load_config(str(path))
+
+        assert cfg == config_module.DEFAULTS
+        assert path.read_bytes() == original
+        assert [p.name for p in config_dir.iterdir()] == ["config.toml"]
+
+    def test_second_corruption_keeps_the_first_backup(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text("first = [broken\n", encoding="utf-8")
+        config_module.load_config(str(path))
+        path.write_text("second = [broken\n", encoding="utf-8")
+        config_module.load_config(str(path))
+
+        contents = sorted(
+            p.read_text(encoding="utf-8") for p in tmp_path.glob("config.toml.bak-*")
+        )
+        assert contents == ["first = [broken\n", "second = [broken\n"]
+
+    def test_backup_names_do_not_collide_within_the_same_second(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(config_module, "_backup_timestamp", lambda: "20261004-120000")
+        path = tmp_path / "config.toml"
+        path.write_text("a = [broken\n", encoding="utf-8")
+        config_module.load_config(str(path))
+        path.write_text("b = [broken\n", encoding="utf-8")
+        config_module.load_config(str(path))
+
+        names = sorted(p.name for p in tmp_path.glob("config.toml.bak-*"))
+        assert names == [
+            "config.toml.bak-20261004-120000",
+            "config.toml.bak-20261004-120000-1",
+        ]
+
+    def test_invalid_utf8_file_is_recovered(self, tmp_path: pathlib.Path) -> None:
+        path = tmp_path / "config.toml"
+        path.write_bytes(b'[model]\nname = "\xff\xfe\xfa"\n')
+
+        cfg = config_module.load_config(str(path))
+
+        assert cfg == config_module.DEFAULTS
+        assert len(list(tmp_path.glob("config.toml.bak-*"))) == 1
+        assert config_module.load_config(str(path))["model"]["name"] == "auto"
+
+    def test_default_write_failure_returns_defaults_without_raising(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text("x = [broken\n", encoding="utf-8")
+
+        def locked(*_args, **_kwargs):
+            raise PermissionError("config.toml is locked")
+
+        monkeypatch.setattr(config_module, "_write_default_config", locked)
+
+        cfg = config_module.load_config(str(path))
+
+        assert cfg == config_module.DEFAULTS
+        # The corrupt file was moved to a backup before the failed write.
+        assert len(list(tmp_path.glob("config.toml.bak-*"))) == 1

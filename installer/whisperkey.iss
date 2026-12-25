@@ -1,5 +1,5 @@
 #define MyAppName "WhisperKey"
-#define MyAppVersion "1.4.3"
+#define MyAppVersion "1.5.0"
 #define MyAppPublisher "p5Patricio"
 #define MyAppURL "https://github.com/p5Patricio/WhisperKey"
 #define MyAppExeName "WhisperKey.exe"
@@ -20,6 +20,8 @@ OutputBaseFilename=WhisperKey-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\assets\icons\app.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 PrivilegesRequired=lowest
 
 [Languages]

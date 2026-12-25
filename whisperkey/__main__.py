@@ -7,6 +7,7 @@ import pathlib
 import sys
 import threading
 from logging.handlers import RotatingFileHandler
+from typing import NoReturn
 
 from whisperkey import config as config_module
 from whisperkey import sounds
@@ -16,8 +17,14 @@ from whisperkey.hotkeys import start_listener
 from whisperkey.injection import inject_text
 from whisperkey.overlay import RecordingOverlay
 from whisperkey.platform import get_platform
+from whisperkey.restart import acquire_lock_for_start
 from whisperkey.state import AppState
-from whisperkey.transcription import load_model, transcription_worker, unload_model
+from whisperkey.transcription import (
+    SerialWorker,
+    load_model,
+    transcription_worker,
+    unload_model,
+)
 from whisperkey.tray import start_tray
 
 log = logging.getLogger(__name__)
@@ -28,6 +35,118 @@ try:
     _CTK_AVAILABLE = True
 except ImportError:  # pragma: no cover
     _CTK_AVAILABLE = False
+
+
+class StartupError(Exception):
+    """Fallo de arranque con un mensaje pensado para mostrarse al usuario."""
+
+
+def _start_input(state, config, overlay, sounds, on_load, on_unload):
+    """Inicia el stream de audio y el listener de teclado.
+
+    En el build ventana (pythonw / PyInstaller) no hay consola: una excepción
+    aquí mataba la aplicación sin ningún aviso. Se convierte en StartupError
+    con un mensaje accionable para que el llamador lo muestre.
+    """
+    try:
+        stream = start_stream(state, config, overlay)
+    except Exception as exc:
+        log.exception("No se pudo iniciar la captura de audio")
+        raise StartupError(
+            "No se pudo abrir el micrófono. Conecta uno o revisa los permisos "
+            "de micrófono de Windows y vuelve a abrir WhisperKey.\n\n"
+            f"Detalle: {exc}"
+        ) from exc
+
+    try:
+        listener = start_listener(
+            state, config, overlay, sounds, on_load=on_load, on_unload=on_unload
+        )
+    except Exception as exc:
+        log.exception("No se pudo iniciar el listener de teclado")
+        try:
+            stop_stream(stream)
+        except Exception as stop_exc:
+            log.warning("Error al detener stream de audio: %s", stop_exc)
+        raise StartupError(
+            "La tecla configurada para los atajos no es válida o no se pudo "
+            "registrar. Revisa la sección [hotkeys] de config.toml y vuelve a "
+            f"abrir WhisperKey.\n\nDetalle: {exc}"
+        ) from exc
+
+    return stream, listener
+
+
+def _fail_startup(message: str, root, platform, instance_lock) -> NoReturn:
+    """Muestra el error al usuario, libera recursos y termina con código 1."""
+    try:
+        from tkinter import messagebox
+
+        messagebox.showerror("WhisperKey", message, parent=root)
+    except Exception as exc:
+        log.warning("No se pudo mostrar el diálogo de error: %s", exc)
+    try:
+        platform.release_single_instance_lock(instance_lock)
+    except Exception as exc:
+        log.warning("Error al liberar el lock de instancia única: %s", exc)
+    try:
+        root.destroy()
+    except Exception:
+        pass
+    sys.exit(1)
+
+
+def _load_config_or_fail(config_path, root, platform, instance_lock) -> dict:
+    """Load the config or show why it could not be loaded and exit.
+
+    Any failure ends in the dialog, not only ValueError: validation imports
+    the keyboard layer lazily, so an ImportError there would otherwise escape
+    and the windowed build would exit without a word.
+    """
+    try:
+        return config_module.load_config(str(config_path))
+    except Exception as exc:
+        if isinstance(exc, ValueError):
+            log.error("Configuración inválida: %s", exc)
+        else:
+            log.exception("No se pudo cargar la configuración")
+        _fail_startup(
+            f"La configuración no es válida: {exc}\n\n"
+            f"Corrige {config_path} y vuelve a abrir WhisperKey.",
+            root,
+            platform,
+            instance_lock,
+        )
+
+
+def _run_onboarding(root, wizard_factory) -> None:
+    """Show the first-run wizard and block until it closes.
+
+    The root window stays withdrawn: showing it left an empty window next to
+    the wizard. The wait uses ``root.mainloop()`` rather than
+    ``wait_window()``: the wizard's worker threads (key capture, mic test,
+    hardware probe) hand results to Tk with ``after()``, and tkinter only
+    accepts calls from other threads while ``mainloop()`` is dispatching.
+    Under ``wait_window()`` those calls raised and the key capture never
+    completed.
+    """
+    wizard = wizard_factory(master=root)
+    window = getattr(wizard, "_window", None)
+    if window is None:
+        return
+
+    def _on_destroy(event) -> None:
+        # <Destroy> also fires for every child widget of the window.
+        if event.widget is window:
+            root.quit()
+
+    window.bind("<Destroy>", _on_destroy, add="+")
+    try:
+        window.lift()
+        window.focus_force()
+    except Exception as exc:
+        log.debug("No se pudo traer el asistente al frente: %s", exc)
+    root.mainloop()
 
 
 def main() -> None:
@@ -64,7 +183,9 @@ def main() -> None:
     # Single Instance Lock
     # ------------------------------------------------------------------
     platform = get_platform()
-    is_single, instance_lock = platform.acquire_single_instance_lock()
+    # After "Reiniciar ahora" the previous instance is still shutting down and
+    # holds the lock for a moment: a restart waits for it, a normal launch doesn't.
+    is_single, instance_lock = acquire_lock_for_start(platform)
     if not is_single:
         log.warning("WhisperKey ya se encuentra en ejecución. Saliendo de la segunda instancia.")
         sys.exit(0)
@@ -89,12 +210,7 @@ def main() -> None:
 
     config_module.migrate_config_if_needed()
 
-    try:
-        config = config_module.load_config(str(config_path))
-    except ValueError as exc:
-        log.error("Configuración inválida: %s", exc)
-        platform.release_single_instance_lock(instance_lock)
-        sys.exit(1)
+    config = _load_config_or_fail(config_path, root, platform, instance_lock)
 
     if first_run and sys.platform == "darwin":
         log.warning(
@@ -110,24 +226,17 @@ def main() -> None:
         if _CTK_AVAILABLE:
             from whisperkey.onboarding import OnboardingWizard
 
-            # Mostrar la ventana principal temporalmente para el onboarding
-            root.deiconify()
-            wizard = OnboardingWizard(master=root)
-            # Esperar a que el wizard se cierre antes de continuar
-            if hasattr(wizard, "_window") and wizard._window is not None:
-                root.wait_window(wizard._window)
-            # Ocultar nuevamente después del onboarding
-            root.withdraw()
+            _run_onboarding(root, OnboardingWizard)
         else:
-            config_module.write_config(str(config_path), {"first_run": False})
+            # write_config rebuilds the file from the template, so pass the full
+            # config: a partial dict would reset every other setting to defaults.
+            config_module.write_config(
+                str(config_path),
+                config_module._deep_merge(config, {"app": {"first_run": False}}),
+            )
 
     # Recargar configuración actualizada tras el onboarding
-    try:
-        config = config_module.load_config(str(config_path))
-    except ValueError as exc:
-        log.error("Configuración inválida: %s", exc)
-        platform.release_single_instance_lock(instance_lock)
-        sys.exit(1)
+    config = _load_config_or_fail(config_path, root, platform, instance_lock)
 
     sounds.set_enabled(config["audio"].get("notification_sounds", True))
 
@@ -156,6 +265,39 @@ def main() -> None:
     state = AppState(audio_queue_maxsize=queue_maxsize)
     overlay = RecordingOverlay(config)
 
+    def _show_load_failure(failure) -> None:
+        """Offer a retry for a failed load. Safe from any thread."""
+        from whisperkey.failure_dialog import show_load_failure
+
+        # Tk windows may only be built on the main thread.
+        root.after(0, lambda: show_load_failure(root, failure, _do_load))
+
+    # Load and unload requests share one worker so they run in the order issued.
+    model_worker = SerialWorker("whisperkey-model")
+
+    def _do_load() -> None:
+        model_worker.submit(
+            load_model, state, config, sounds, overlay, on_failure=_show_load_failure
+        )
+
+    def _do_unload() -> None:
+        model_worker.submit(unload_model, state)
+
+    # Audio stream (siempre activo) y listener de teclado. Se inician antes del
+    # worker y del loader para que un fallo salga limpio, sin un servidor a medio
+    # arrancar que haya que desmontar.
+    try:
+        stream, listener = _start_input(
+            state,
+            config,
+            overlay,
+            sounds,
+            on_load=_do_load,
+            on_unload=_do_unload,
+        )
+    except StartupError as exc:
+        _fail_startup(str(exc), root, platform, instance_lock)
+
     # ------------------------------------------------------------------
     # Splash screen
     # ------------------------------------------------------------------
@@ -179,7 +321,7 @@ def main() -> None:
         if splash is not None:
             splash.set_status("Cargando modelo Whisper...")
         try:
-            load_model(state, config, sounds, overlay)
+            load_model(state, config, sounds, overlay, on_failure=_show_load_failure)
         except Exception as exc:
             log.exception("Error al cargar modelo Whisper: %s", exc)
         finally:
@@ -191,26 +333,6 @@ def main() -> None:
         daemon=True,
     )
     loader.start()
-
-    def _do_load() -> None:
-        threading.Thread(
-            target=load_model,
-            args=(state, config, sounds, overlay),
-            daemon=True,
-        ).start()
-
-    # 3. Audio stream — siempre activo
-    stream = start_stream(state, config, overlay)
-
-    # 4. Keyboard listener
-    listener = start_listener(
-        state,
-        config,
-        overlay,
-        sounds,
-        on_load=_do_load,
-        on_unload=lambda: unload_model(state),
-    )
 
     # 5. Tray — daemon thread (no bloquea main thread)
     def _on_quit(icon=None) -> None:
@@ -280,7 +402,7 @@ def main() -> None:
         args=(state, config),
         kwargs={
             "on_load": _do_load,
-            "on_unload": lambda: unload_model(state),
+            "on_unload": _do_unload,
             "on_quit": _on_quit,
             "master": root,
         },

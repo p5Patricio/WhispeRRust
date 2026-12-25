@@ -14,9 +14,6 @@ from pathlib import Path
 
 from whisperkey.platform import get_platform
 
-TORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
-TORCH_CUDA_INDEX = "https://download.pytorch.org/whl/cu121"
-
 platform = get_platform()
 
 HERE = platform.get_project_root()
@@ -46,7 +43,7 @@ def fail(msg: str) -> None:
 
 
 def check_python() -> None:
-    step(1, 5, "Verificando Python...")
+    step(1, 4, "Verificando Python...")
     v = sys.version_info
     if v < (3, 12):
         fail(
@@ -56,28 +53,11 @@ def check_python() -> None:
     ok(f"Python {v.major}.{v.minor}.{v.micro}")
 
 
-# ── 2. Detectar GPU ───────────────────────────────────────────────────────────
-
-
-def detect_gpu() -> bool:
-    """Retorna True si se detectó GPU acelerada (CUDA o MPS)."""
-    step(2, 5, "Detectando GPU...")
-    device, _ = platform.detect_gpu()
-    if device == "cuda":
-        ok("GPU CUDA detectada")
-        return True
-    if device == "mps":
-        ok("Apple Silicon MPS detectado")
-        return True
-    warn("No se detectó GPU acelerada. Se usará CPU.")
-    return False
-
-
-# ── 3. Crear entorno virtual ──────────────────────────────────────────────────
+# ── 2. Crear entorno virtual ──────────────────────────────────────────────────
 
 
 def create_venv() -> None:
-    step(3, 5, "Creando entorno virtual...")
+    step(2, 4, "Creando entorno virtual...")
     if VENV_DIR.exists():
         warn(f".venv ya existe en {VENV_DIR}. Se reutilizará.")
         ok("Entorno virtual existente")
@@ -86,11 +66,11 @@ def create_venv() -> None:
     ok(f"Entorno virtual creado en {VENV_DIR}")
 
 
-# ── 4. Instalar dependencias ──────────────────────────────────────────────────
+# ── 3. Instalar dependencias ──────────────────────────────────────────────────
 
 
-def install_deps(has_gpu: bool) -> None:  # noqa: ARG001
-    step(4, 5, "Instalando dependencias...")
+def install_deps() -> None:
+    step(3, 4, "Instalando dependencias...")
 
     def run_pip(*args: str) -> None:
         cmd = [str(PYTHON), "-m", "pip", *args]
@@ -101,37 +81,25 @@ def install_deps(has_gpu: bool) -> None:  # noqa: ARG001
     run_pip("install", "--upgrade", "pip", "--quiet")
     ok("pip actualizado")
 
-    device, _ = platform.detect_gpu()
-    if device == "cuda":
-        torch_index = TORCH_CUDA_INDEX
-    elif device == "mps":
-        torch_index = None
-    else:
-        torch_index = TORCH_CPU_INDEX
-
-    if torch_index:
-        print(f"  Instalando PyTorch desde {torch_index} (puede tardar varios minutos)...")
-        run_pip("install", "torch", "--index-url", torch_index, "--quiet")
-    else:
-        print("  Instalando PyTorch (puede tardar varios minutos)...")
-        run_pip("install", "torch", "--quiet")
-    ok("PyTorch instalado")
-
     print("  Instalando dependencias del proyecto...")
     run_pip("install", "-r", str(REQUIREMENTS), "--quiet")
     ok("Dependencias instaladas")
 
 
-# ── 5. Generar lanzador y autostart ───────────────────────────────────────────
+# ── 4. Generar lanzador y autostart ───────────────────────────────────────────
 
 
 def generate_launcher() -> None:
-    step(5, 5, "Generando lanzador...")
+    step(4, 4, "Generando lanzador...")
     platform.generate_launcher()
     ok("Lanzador generado")
 
-    print("\n  ¿Querés que WhisperKey inicie automáticamente? [s/N] s (Auto-seleccionado por asistente)")
-    answer = "s"
+    try:
+        answer = input(
+            "\n  ¿Quieres que WhisperKey inicie automáticamente con el equipo? [s/N] "
+        ).strip().lower()
+    except EOFError:  # sin terminal interactiva: no se decide por el usuario
+        answer = ""
     if answer in ("s", "si", "sí", "y", "yes"):
         try:
             platform.setup_autostart()
@@ -175,9 +143,8 @@ def main() -> None:
     print("=" * 60)
 
     check_python()
-    has_gpu = detect_gpu()
     create_venv()
-    install_deps(has_gpu)
+    install_deps()
     generate_launcher()
     print_summary()
 
