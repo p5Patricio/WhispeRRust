@@ -1,4 +1,4 @@
-export const REPO = 'p5Patricio/WhisperKey';
+export const REPO = 'p5Patricio/WhispeRRust';
 export const REPO_URL = `https://github.com/${REPO}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
 export const FALLBACK_VERSION = 'v2.0.0';

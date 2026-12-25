@@ -7,6 +7,8 @@ Este documento define la arquitectura, normas y directrices operativas que **tod
 ## 1. Reglas generales
 
 - **Producto principal:** WhispeRRust (escrito así, con esa capitalización), app nativa de Windows en Rust + Tauri 2. Las versiones Python (WhisperKey) viven solo en las ramas `v1-python-fasterwhisper` y `v2-python-whispercpp`; no se agrega código Python a `main`.
+- **Nombre del repositorio:** se renombró de `WhisperKey` a `WhispeRRust`. No crear otro repositorio `p5Patricio/WhisperKey`: rompería la redirección que usan el updater de la versión Python y los enlaces viejos.
+- **Nombres que se conservan:** el identificador `com.whisperkey.desktop`, la carpeta `~/.whisperkey` y el paquete `whisperkey-desktop`. Cambiar los dos primeros haría perder datos de los usuarios.
 - **Gestor de paquetes web (ESTRICTO):** para todo lo de Node/TypeScript (`desktop/`, `web/`) usar **solo `pnpm`**. Prohibido `npm` y `yarn`.
 - **Commits y Git:**
   - Solo **Conventional Commits** (`feat:`, `fix:`, `refactor:`, `test:`, `chore:`, `docs:`).
@@ -40,7 +42,7 @@ Este documento define la arquitectura, normas y directrices operativas que **tod
 ## 3. Estructura de directorios
 
 ```
-WhisperKey/
+WhispeRRust/
 ├── .agents/        Skills del agente instaladas vía autoskills
 ├── desktop/        WhispeRRust: app Tauri, crates de Rust y UI
 │   ├── crates/     wk-protocol, wk-audio, wk-inference
@@ -62,5 +64,5 @@ WhisperKey/
 - **Flags de compilación (`desktop/.cargo/config.toml`):** `CMAKE_CUDA_ARCHITECTURES` cubre de GTX 900 a RTX 50, `GGML_NATIVE=OFF` evita atar el binario al procesador que compila, y `CMAKE_C(XX)_FLAGS_RELEASE` repone `/O2`, que el crate `cmake` omite con el generador de Visual Studio. No los quites.
 - **Hooks del instalador (`desktop/src-tauri/nsis/hooks.nsh`):** NSIS busca la carpeta anterior en `HKCU\Software\<publisher>\<producto>`. Si cambia `bundle.publisher`, hay que migrar esa clave; si no, la actualización falla con "Error launching installer".
 - **Releases:** cada release lleva también el `.sha256` del instalador (lo verifica el updater de la versión Python).
-- **Publicación:** los releases van en este mismo repo (`p5Patricio/WhisperKey`) como release "latest" con tags `v2.x`. Las versiones Python quedan en los releases `v1.x`. El updater de la versión Python ofrece el último release; tenelo en cuenta al publicar.
+- **Publicación:** los releases van en este mismo repo (`p5Patricio/WhispeRRust`) como release "latest" con tags `v2.x`. Las versiones Python quedan en los releases `v1.x`. El updater de la versión Python ofrece el último release; tenelo en cuenta al publicar.
 - **Landing:** `pnpm --dir web build` regenera `docs/`, que GitHub Pages sirve desde `main`.

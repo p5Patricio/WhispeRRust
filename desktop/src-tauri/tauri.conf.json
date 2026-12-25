@@ -48,7 +48,7 @@
     "publisher": "Patricio García",
     "copyright": "Copyright (c) 2026 Patricio García",
     "license": "MIT",
-    "homepage": "https://github.com/p5Patricio/WhisperKey",
+    "homepage": "https://github.com/p5Patricio/WhispeRRust",
     "shortDescription": "Local voice dictation for Windows",
     "windows": {
       "webviewInstallMode": { "type": "embedBootstrapper" },

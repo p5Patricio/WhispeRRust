@@ -21,11 +21,11 @@
 - Comandos: `cd desktop`, `pnpm install`, `pnpm tauri build`.
 
 ## Opciones Secundarias
-- WhisperKey Python v2 (Python + binarios C++ de whisper.cpp, CPU o GPU, instalador de ~28 MB en releases v1.x): https://github.com/p5Patricio/WhisperKey/tree/v2-python-whispercpp
-- WhisperKey Python v1 (faster-whisper): https://github.com/p5Patricio/WhisperKey/tree/v1-python-fasterwhisper
-- Releases e instaladores: https://github.com/p5Patricio/WhisperKey/releases
+- WhisperKey Python v2 (Python + binarios C++ de whisper.cpp, CPU o GPU, instalador de ~28 MB en releases v1.x): https://github.com/p5Patricio/WhispeRRust/tree/v2-python-whispercpp
+- WhisperKey Python v1 (faster-whisper): https://github.com/p5Patricio/WhispeRRust/tree/v1-python-fasterwhisper
+- Releases e instaladores: https://github.com/p5Patricio/WhispeRRust/releases
 
 ## Enlaces Oficiales
 - [Sitio Web](https://whisperkey.symmetricalcode.com/): Descargas, documentación e instalación.
 - [Symmetrical Code](https://www.symmetricalcode.com/): Estudio de desarrollo detrás de WhispeRRust.
-- [GitHub](https://github.com/p5Patricio/WhisperKey): Código fuente, releases y seguimiento de issues.
+- [GitHub](https://github.com/p5Patricio/WhispeRRust): Código fuente, releases y seguimiento de issues.

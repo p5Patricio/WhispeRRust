@@ -10,7 +10,7 @@ Dictado por voz 100% local para Windows, escrito en Rust. Mantenés una tecla, h
 ![Tauri](https://img.shields.io/badge/tauri-2-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![GitHub release](https://img.shields.io/github/v/release/p5Patricio/WhisperKey)
+![GitHub release](https://img.shields.io/github/v/release/p5Patricio/WhispeRRust)
 
 ---
 
@@ -29,7 +29,7 @@ Dictado por voz 100% local para Windows, escrito en Rust. Mantenés una tecla, h
 
 **No necesitás una placa de video: alcanza con el procesador.** Una GPU NVIDIA es opcional y hace que cada dictado sea más rápido. Antes de descargar, mirá en [Compatibilidad](#compatibilidad) qué equipos están probados.
 
-1. Descargá `WhispeRRust_<versión>_x64-setup.exe` desde el [último release](https://github.com/p5Patricio/WhisperKey/releases/latest). Pesa unos 1 GB porque incluye el modelo `small` de Whisper y las librerías de CUDA.
+1. Descargá `WhispeRRust_<versión>_x64-setup.exe` desde el [último release](https://github.com/p5Patricio/WhispeRRust/releases/latest). Pesa unos 1 GB porque incluye el modelo `small` de Whisper y las librerías de CUDA.
 2. Ejecutalo. No pide permisos de administrador. Si tu Windows no tiene WebView2 (Windows 11 ya lo trae), lo descarga durante la instalación. El instalador todavía no está firmado: si aparece SmartScreen, elegí **Más información** y **Ejecutar de todas formas**.
 3. Al abrirse carga el modelo incluido, sin descargar nada, y un recorrido corto te deja probar el micrófono y tu primer dictado.
 
@@ -61,7 +61,7 @@ La versión 2.0.0 se probó en **un solo equipo real**: una laptop con Windows 1
 | Procesador sin AVX2 | ❌ No funciona | La app muestra un error que lo explica |
 | Windows de 32 bits, macOS y Linux | ❌ No funciona | No hay versión |
 
-Si la GPU falla o no termina de cargar en 2 minutos, el modo `Auto` pasa al procesador. ¿Lo usaste en un equipo que no está probado? [Contanos cómo te fue](https://github.com/p5Patricio/WhisperKey/issues) con tu procesador, tu GPU y tu versión de Windows.
+Si la GPU falla o no termina de cargar en 2 minutos, el modo `Auto` pasa al procesador. ¿Lo usaste en un equipo que no está probado? [Contanos cómo te fue](https://github.com/p5Patricio/WhispeRRust/issues) con tu procesador, tu GPU y tu versión de Windows.
 
 ## Si venís de la versión Python
 
@@ -104,8 +104,8 @@ desktop/
 Requisitos: Rust estable (toolchain MSVC), CUDA 12.x (`CUDA_PATH` apuntando a la instalación), Node.js y pnpm.
 
 ```powershell
-git clone https://github.com/p5Patricio/WhisperKey.git
-cd WhisperKey\desktop
+git clone https://github.com/p5Patricio/WhispeRRust.git
+cd WhispeRRust\desktop
 pnpm install
 pnpm tauri build
 ```
@@ -122,12 +122,12 @@ pnpm build
 
 ## Versiones anteriores (Python)
 
-WhispeRRust reemplaza a WhisperKey, la versión original en Python. Las versiones Python siguen disponibles como opciones secundarias:
+WhispeRRust reemplaza a WhisperKey, la versión original en Python, que ya no se desarrolla. Este repositorio también se llamaba WhisperKey. El código y los instaladores de Python siguen disponibles:
 
 | Versión | Motor | Código |
 |---|---|---|
-| WhisperKey v2 (Python + binarios C++ de whisper.cpp, CPU o GPU) | whisper.cpp | rama [`v2-python-whispercpp`](https://github.com/p5Patricio/WhisperKey/tree/v2-python-whispercpp), instaladores en los [releases v1.x](https://github.com/p5Patricio/WhisperKey/releases) |
-| WhisperKey v1 (Python + faster-whisper) | faster-whisper | rama [`v1-python-fasterwhisper`](https://github.com/p5Patricio/WhisperKey/tree/v1-python-fasterwhisper) |
+| WhisperKey v2 (Python + binarios C++ de whisper.cpp, CPU o GPU) | whisper.cpp | rama [`v2-python-whispercpp`](https://github.com/p5Patricio/WhispeRRust/tree/v2-python-whispercpp), con mejoras posteriores a la v1.4.3 que no tienen instalador; instaladores en los [releases v1.x](https://github.com/p5Patricio/WhispeRRust/releases) |
+| WhisperKey v1 (Python + faster-whisper) | faster-whisper | rama [`v1-python-fasterwhisper`](https://github.com/p5Patricio/WhispeRRust/tree/v1-python-fasterwhisper) |
 
 ## Licencia
 
